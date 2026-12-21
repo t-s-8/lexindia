@@ -1,0 +1,22 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python virtual environment & cache
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# ChromaDB persistent store (optional to ignore generated vector data)
+backend/chroma_db/
+
+# macOS system files
+.DS_Store
+
+frontend/node_modules/
+frontend/dist/
