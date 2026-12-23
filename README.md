@@ -62,6 +62,13 @@ Every source document and its origin URL is listed in [`data/manifest.json`](dat
 .venv/bin/pytest backend/test_ask.py -v
 ```
 
+For the Playwright invalid-citation UI test (saves screenshot to `test_results/invalid_citation_ui.png`):
+
+```bash
+.venv/bin/pip install playwright && .venv/bin/python -m playwright install chromium
+.venv/bin/pytest backend/test_invalid_citation_ui.py -v
+```
+
 ## Docker
 
 ```bash
