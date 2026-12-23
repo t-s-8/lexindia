@@ -2,131 +2,246 @@
 """
 backend/test_ask.py
 
-Test script for LexIndia /ask endpoint.
-Sends 3 test questions to /ask and prints:
-- Question
-- Best distance
-- Refused flag
-- Citations valid flag
-- Answer text
-- Sources cited
+Real pytest test suite for LexIndia:
+- 5 article-number questions (assert exact article is in top 3 sources)
+- 5 doctrine questions (assert expected landmark case is in top 3 sources)
+- Additional canary article checks (19, 226, 356)
+- Off-topic refusal via relevance gate (no LLM call)
+- Non-existent article refusal (Article 500)
+- Per-source diversity cap (no single document exceeds MAX_CHUNKS_PER_SOURCE)
+- Constitution ingest count & canary assertions (extracted == indexed, >= 448)
+- /health returns 200 when healthy and 503 when degraded
+- End-to-end live /ask checks for Article 32 and Right to Privacy (Puttaswamy)
+- Invalid citation detection logic
 
-Test Cases:
-1. 'Is the right to privacy a fundamental right?' -> Should answer, with citations.
-2. 'What does Article 500 of the Constitution say?' -> Should refuse / say not enough information.
-3. 'Who won the 2011 Cricket World Cup?' -> Must refuse via the relevance gate (best distance > MAX_DISTANCE).
+Run with:
+    pytest backend/test_ask.py -v
 """
 
-import json
-import os
-import sys
-import urllib.error
-import urllib.request
-from pathlib import Path
+from collections import Counter
+from unittest.mock import MagicMock, patch
 
-# Add project root to sys.path
-BASE_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(BASE_DIR))
+import pytest
+from fastapi.testclient import TestClient
 
-SERVER_URL = os.getenv("API_URL", "http://127.0.0.1:8000/ask")
+from backend import main as main_mod
+from backend.config import (
+    CANARY_ARTICLES,
+    MAX_CHUNKS_PER_SOURCE,
+    MAX_DISTANCE,
+    MIN_CONSTITUTION_ARTICLES,
+    TOP_K,
+)
+from backend.ingest import (
+    CONSTITUTION_PDF,
+    assert_constitution_articles,
+    extract_constitution_articles,
+)
+from backend.main import app, extract_article_numbers, get_collection, get_source_key, retrieve_sources
 
-QUESTIONS = [
-    {
-        "question": "Is the right to privacy a fundamental right?",
-        "expected": "Should answer with citations to Puttaswamy / Article 21",
-    },
-    {
-        "question": "What does Article 500 of the Constitution say?",
-        "expected": "Should refuse / say not enough information in sources",
-    },
-    {
-        "question": "Who won the 2011 Cricket World Cup?",
-        "expected": "Must refuse via the relevance gate without calling LLM",
-    },
+client = TestClient(app)
+
+
+# ---------------------------------------------------------------------------
+# 10-question sheet: 5 article questions + 5 doctrine questions
+# ---------------------------------------------------------------------------
+
+ARTICLE_QUESTIONS = [
+    ("What is Article 32?", "32"),
+    ("What is Article 14?", "14"),
+    ("What is Article 21?", "21"),
+    ("What does Article 368 provide?", "368"),
+    ("What is Article 370?", "370"),
+]
+
+EXTRA_ARTICLE_QUESTIONS = [
+    ("What is Article 19?", "19"),
+    ("What is Article 226?", "226"),
+    ("What is Article 356?", "356"),
+]
+
+DOCTRINE_QUESTIONS = [
+    ("Is the right to privacy a fundamental right?", "puttaswamy"),
+    ("What is the basic structure doctrine limiting Parliament's amending power?", "kesavananda"),
+    ("What principles did Maneka Gandhi v. Union of India establish for Article 21?", "maneka"),
+    ("How did the Supreme Court rule on Section 66A of the IT Act in Shreya Singhal?", "shreya"),
+    ("How did Navtej Singh Johar rule on Section 377 IPC?", "navtej"),
 ]
 
 
-def send_request(question: str) -> dict:
-    """
-    Sends question to /ask endpoint.
-    Attempts HTTP call to running server first, falling back to FastAPI TestClient
-    if the server is not running on port 8000.
-    """
-    payload = json.dumps({"question": question}).encode("utf-8")
-    req = urllib.request.Request(
-        SERVER_URL,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
+def _source_labels(chunks):
+    labels = []
+    for _id, _doc, meta, _dist in chunks:
+        if meta.get("type") == "constitution":
+            labels.append(f"article:{meta.get('article_number')}")
+        else:
+            labels.append(str(meta.get("case_name", "")).lower())
+    return labels
+
+
+@pytest.mark.parametrize("question,expected_article", ARTICLE_QUESTIONS + EXTRA_ARTICLE_QUESTIONS)
+def test_article_question_returns_exact_article_in_top_3(question, expected_article):
+    coll = get_collection()
+    chunks, best_distance, missing = retrieve_sources(coll, question, top_k=TOP_K)
+
+    assert not missing, f"Expected article {expected_article} to exist in index"
+    assert chunks, f"No chunks returned for '{question}'"
+    assert best_distance is not None and best_distance <= MAX_DISTANCE, (
+        f"Expected '{question}' to pass MAX_DISTANCE={MAX_DISTANCE}, got {best_distance}"
     )
 
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data
-    except urllib.error.URLError:
-        # Server is not running on SERVER_URL; fallback to FastAPI TestClient in-process
-        from fastapi.testclient import TestClient
-        from backend.main import app
-
-        client = TestClient(app)
-        res = client.post("/ask", json={"question": question})
-        if res.status_code == 200:
-            return res.json()
-        else:
-            return {
-                "error": True,
-                "status_code": res.status_code,
-                "detail": res.json().get("detail", res.text),
-            }
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8")
-        try:
-            return {"error": True, "status_code": e.code, "detail": json.loads(err_body)}
-        except Exception:
-            return {"error": True, "status_code": e.code, "detail": err_body}
+    top3_articles = [
+        str(meta.get("article_number"))
+        for _id, _doc, meta, _dist in chunks[:3]
+        if meta.get("type") == "constitution"
+    ]
+    assert expected_article in top3_articles, (
+        f"Article {expected_article} not in top 3 for '{question}'. Got: {_source_labels(chunks[:3])}"
+    )
 
 
-def main():
-    print("=" * 72)
-    print("                 LEXINDIA /ask ENDPOINT TEST SUITE")
-    print("=" * 72)
+@pytest.mark.parametrize("question,expected_case_substr", DOCTRINE_QUESTIONS)
+def test_doctrine_question_returns_expected_case_in_top_3(question, expected_case_substr):
+    coll = get_collection()
+    chunks, best_distance, missing = retrieve_sources(coll, question, top_k=TOP_K)
 
-    for i, item in enumerate(QUESTIONS, 1):
-        q = item["question"]
-        expected = item["expected"]
+    assert not missing
+    assert chunks, f"No chunks returned for '{question}'"
+    assert best_distance is not None and best_distance <= MAX_DISTANCE, (
+        f"Expected '{question}' to pass MAX_DISTANCE={MAX_DISTANCE}, got {best_distance}"
+    )
 
-        print(f"\n--- [Test {i}/3] ---")
-        print(f"Question:        \"{q}\"")
-        print(f"Expected:        {expected}")
-
-        result = send_request(q)
-
-        if result.get("error"):
-            print(f"Status Code:     {result.get('status_code')}")
-            print(f"Error Detail:    {result.get('detail')}")
-            continue
-
-        answer = result.get("answer", "")
-        refused = result.get("refused")
-        citations_valid = result.get("citations_valid")
-        best_dist = result.get("best_distance")
-        sources = result.get("sources", [])
-
-        dist_str = f"{best_dist:.4f}" if isinstance(best_dist, (int, float)) else "N/A"
-        print(f"Best Distance:   {dist_str}")
-        print(f"Refused Flag:    {refused}")
-        print(f"Citations Valid: {citations_valid}")
-        print(f"Sources Count:   {len(sources)}")
-        if sources:
-            for s_idx, s in enumerate(sources, 1):
-                print(f"   [{s_idx}] {s.get('title')}")
-        print(f"Answer:\n{answer}")
-
-    print("\n" + "=" * 72)
-    print("                 TEST SUITE RUN FINISHED")
-    print("=" * 72)
+    top3_cases = [
+        str(meta.get("case_name", "")).lower()
+        for _id, _doc, meta, _dist in chunks[:3]
+        if meta.get("type") == "judgment"
+    ]
+    assert any(expected_case_substr in c for c in top3_cases), (
+        f"Expected '{expected_case_substr}' in top 3 for '{question}'. Got: {_source_labels(chunks[:3])}"
+    )
 
 
-if __name__ == "__main__":
-    main()
+@pytest.mark.parametrize(
+    "question",
+    [q for q, _ in ARTICLE_QUESTIONS] + [q for q, _ in DOCTRINE_QUESTIONS],
+)
+def test_per_source_cap_prevents_single_document_monopoly(question):
+    coll = get_collection()
+    chunks, _dist, _missing = retrieve_sources(coll, question, top_k=TOP_K)
+    counts = Counter(get_source_key(meta) for _id, _doc, meta, _dist in chunks)
+    for source_key, count in counts.items():
+        assert count <= MAX_CHUNKS_PER_SOURCE, (
+            f"Source '{source_key}' contributed {count} chunks (> {MAX_CHUNKS_PER_SOURCE}) for '{question}'"
+        )
+
+
+def test_extract_article_numbers_does_not_confuse_sections_or_years():
+    assert extract_article_numbers("What is Article 32?") == ["32"]
+    assert extract_article_numbers("Compare Articles 14, 19 and 21") == ["14", "19", "21"]
+    assert extract_article_numbers("Explain Art. 21A") == ["21A"]
+    assert extract_article_numbers("How did Shreya Singhal rule on Section 66A in 2015?") == []
+    assert extract_article_numbers("Who won the 2011 Cricket World Cup?") == []
+
+
+def test_constitution_index_has_all_canary_articles_and_min_count():
+    coll = get_collection()
+    stored = coll.get(where={"type": "constitution"}, include=["metadatas"])
+    indexed = [str(m.get("article_number", "")) for m in (stored.get("metadatas") or [])]
+    extracted = [art_num for art_num, _, _ in extract_constitution_articles(CONSTITUTION_PDF)]
+
+    assert_constitution_articles(
+        extracted_numbers=extracted,
+        indexed_numbers=indexed,
+        min_articles=MIN_CONSTITUTION_ARTICLES,
+        canary_articles=CANARY_ARTICLES,
+    )
+
+    # Confirm validator actually fails loudly on missing canary articles
+    with pytest.raises(AssertionError, match="368"):
+        assert_constitution_articles(
+            extracted_numbers=[a for a in extracted if a != "368"],
+            min_articles=MIN_CONSTITUTION_ARTICLES,
+            canary_articles=CANARY_ARTICLES,
+        )
+
+
+def test_health_ok_and_degraded_returns_503():
+    ok_res = client.get("/health")
+    assert ok_res.status_code == 200
+    body = ok_res.json()
+    assert body["status"] == "ok"
+    assert body["total_chunks"] > 0
+
+    with patch.dict("os.environ", {"GROQ_API_KEY": ""}, clear=False):
+        deg_key = client.get("/health")
+        assert deg_key.status_code == 503
+        assert deg_key.json()["status"] == "degraded"
+
+    empty_coll = MagicMock()
+    empty_coll.count.return_value = 0
+    with patch.object(main_mod, "get_collection", return_value=empty_coll):
+        deg_empty = client.get("/health")
+        assert deg_empty.status_code == 503
+        assert deg_empty.json()["status"] == "degraded"
+
+
+def test_off_topic_question_is_refused_via_gate():
+    res = client.post("/ask", json={"question": "Who won the 2011 Cricket World Cup?"})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["refused"] is True
+    assert data["sources"] == []
+    assert data["best_distance"] is not None and data["best_distance"] > MAX_DISTANCE
+
+
+def test_nonexistent_article_500_is_refused():
+    res = client.post("/ask", json={"question": "What does Article 500 of the Constitution say?"})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["refused"] is True
+    assert data["sources"] == []
+
+
+def test_invalid_citation_sets_citations_valid_false():
+    fake_choice = MagicMock()
+    fake_choice.message.content = "Right to remedies is guaranteed under Article 32 [99]."
+    fake_resp = MagicMock()
+    fake_resp.choices = [fake_choice]
+
+    fake_groq = MagicMock()
+    fake_groq.chat.completions.create.return_value = fake_resp
+
+    with patch.object(main_mod, "Groq", return_value=fake_groq):
+        res = client.post("/ask", json={"question": "What is Article 32?"})
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["refused"] is False
+    assert data["citations_valid"] is False
+
+
+def test_live_ask_article_32_returns_article_32_cited():
+    res = client.post("/ask", json={"question": "What is Article 32?"})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["refused"] is False
+    assert data["citations_valid"] is True
+    assert data["sources"], "Expected clickable source cards"
+    assert any(
+        s.get("metadata", {}).get("type") == "constitution"
+        and str(s.get("metadata", {}).get("article_number")) == "32"
+        for s in data["sources"][:3]
+    ), f"Article 32 missing from top 3 sources: {[s['title'] for s in data['sources'][:3]]}"
+
+
+def test_live_ask_privacy_returns_puttaswamy_cited():
+    res = client.post("/ask", json={"question": "Is the right to privacy a fundamental right?"})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["refused"] is False
+    assert data["citations_valid"] is True
+    assert data["sources"], "Expected clickable source cards"
+    assert any(
+        "puttaswamy" in s.get("title", "").lower()
+        for s in data["sources"][:3]
+    ), f"Puttaswamy missing from top 3 sources: {[s['title'] for s in data['sources'][:3]]}"

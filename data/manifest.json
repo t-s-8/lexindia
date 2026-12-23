@@ -1,0 +1,136 @@
+{
+  "description": "LexIndia corpus manifest listing every source document and its origin.",
+  "sources": [
+    {
+      "filename": "data/constitution.pdf",
+      "type": "constitution",
+      "display_title": "The Constitution of India",
+      "source_url": "https://legislative.gov.in/constitution-of-india/",
+      "notes": "Official bare-act PDF included in repository; Part I through Part XXII (pages 33-283)."
+    },
+    {
+      "filename": "data/judgements/AK_Gopalan_1950.pdf",
+      "type": "judgment",
+      "case_name": "A. K. Gopalan",
+      "short_name": "AK Gopalan",
+      "display_title": "A.K. Gopalan v. State of Madras",
+      "year": 1950,
+      "citation": "1950 SCR 88; AIR 1950 SC 27",
+      "line": "Article 21",
+      "source_url": "https://indiankanoon.org/doc/1857950/",
+      "notes": "Preventive detention and early narrow reading of 'procedure established by law' under Article 21."
+    },
+    {
+      "filename": "data/judgements/kesavananda_bharati_1973.pdf",
+      "type": "judgment",
+      "case_name": "Kesavananda Bharati",
+      "display_title": "Kesavananda Bharati v. State of Kerala",
+      "year": 1973,
+      "citation": "(1973) 4 SCC 225; 1973 Supp SCR 1",
+      "line": "Basic Structure",
+      "source_url": "Pre-existing in repository (Supreme Court Reports [1973] Supp. S.C.R.)",
+      "notes": "13-judge bench establishing the Basic Structure doctrine limiting Article 368."
+    },
+    {
+      "filename": "data/judgements/Indira_Nehru_Gandhi_1975.pdf",
+      "type": "judgment",
+      "case_name": "Indira Nehru Gandhi",
+      "display_title": "Indira Nehru Gandhi v. Raj Narain",
+      "year": 1975,
+      "citation": "1975 Supp SCC 1; AIR 1975 SC 2299",
+      "line": "Basic Structure",
+      "source_url": "https://indiankanoon.org/doc/936707/",
+      "notes": "Struck down clause (4) of Article 329A; affirmed free and fair elections and rule of law as basic structure."
+    },
+    {
+      "filename": "data/judgements/Maneka_Gandhi.pdf",
+      "type": "judgment",
+      "case_name": "Maneka Gandhi",
+      "display_title": "Maneka Gandhi v. Union of India",
+      "year": 1978,
+      "citation": "(1978) 1 SCC 248; AIR 1978 SC 597",
+      "line": "Article 21",
+      "source_url": "Pre-existing in repository",
+      "notes": "Golden Triangle of Articles 14, 19, and 21; fair, just, and reasonable procedure."
+    },
+    {
+      "filename": "data/judgements/Minerva_Mills_1980.pdf",
+      "type": "judgment",
+      "case_name": "Minerva Mills",
+      "display_title": "Minerva Mills Ltd. v. Union of India",
+      "year": 1980,
+      "citation": "(1980) 3 SCC 625; AIR 1980 SC 1789",
+      "line": "Basic Structure",
+      "source_url": "https://indiankanoon.org/doc/1939993/",
+      "notes": "Struck down sections 4 and 55 of the 42nd Amendment; harmony between Part III and Part IV."
+    },
+    {
+      "filename": "data/judgements/Indra_Sawhney_1992.pdf",
+      "type": "judgment",
+      "case_name": "Indra Sawhney",
+      "display_title": "Indra Sawhney v. Union of India",
+      "year": 1992,
+      "citation": "1992 Supp (3) SCC 217; AIR 1993 SC 477",
+      "line": "Reservation (Article 16)",
+      "source_url": "https://indiankanoon.org/doc/1363234/",
+      "notes": "Mandal Commission case; upheld 27% OBC reservation, creamy layer exclusion, and 50% ceiling."
+    },
+    {
+      "filename": "data/judgements/SR_Bommai_1994.pdf",
+      "type": "judgment",
+      "case_name": "S. R. Bommai",
+      "short_name": "SR Bommai",
+      "display_title": "S.R. Bommai v. Union of India",
+      "year": 1994,
+      "citation": "(1994) 3 SCC 1; AIR 1994 SC 1918",
+      "line": "Article 356",
+      "source_url": "https://indiankanoon.org/doc/60799/",
+      "notes": "Judicial review of President's Rule under Article 356; federalism and secularism as basic structure."
+    },
+    {
+      "filename": "data/judgements/Shreya_Singhal_2015.pdf",
+      "type": "judgment",
+      "case_name": "Shreya Singhal",
+      "display_title": "Shreya Singhal v. Union of India",
+      "year": 2015,
+      "citation": "(2015) 5 SCC 1; AIR 2015 SC 1523",
+      "line": "Article 19",
+      "source_url": "Pre-existing in repository",
+      "notes": "Struck down Section 66A of the IT Act under Article 19(1)(a)."
+    },
+    {
+      "filename": "data/judgements/K_S_Puttaswamy.pdf",
+      "type": "judgment",
+      "case_name": "K. S. Puttaswamy",
+      "short_name": "K S Puttaswamy",
+      "display_title": "Justice K. S. Puttaswamy (Retd.) v. Union of India",
+      "year": 2017,
+      "citation": "(2017) 10 SCC 1",
+      "line": "Article 21",
+      "source_url": "Pre-existing in repository",
+      "notes": "9-judge bench recognizing the right to privacy as a fundamental right under Article 21."
+    },
+    {
+      "filename": "data/judgements/Navtej_Singh_Johar.pdf",
+      "type": "judgment",
+      "case_name": "Navtej Singh Johar",
+      "display_title": "Navtej Singh Johar v. Union of India",
+      "year": 2018,
+      "citation": "(2018) 10 SCC 1; AIR 2018 SC 4321",
+      "line": "Articles 14, 15, 19, 21",
+      "source_url": "Pre-existing in repository",
+      "notes": "Decriminalized consensual same-sex conduct under Section 377 IPC on constitutional grounds."
+    },
+    {
+      "filename": "data/judgements/Anuradha_Bhasin_2020.pdf",
+      "type": "judgment",
+      "case_name": "Anuradha Bhasin",
+      "display_title": "Anuradha Bhasin v. Union of India",
+      "year": 2020,
+      "citation": "(2020) 3 SCC 637; AIR 2020 SC 1308",
+      "line": "Article 19",
+      "source_url": "https://indiankanoon.org/doc/82461587/",
+      "notes": "Proportionality test for internet shutdowns and Section 144 orders under Articles 19(1)(a) and 19(1)(g)."
+    }
+  ]
+}

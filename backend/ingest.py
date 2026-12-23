@@ -5,51 +5,62 @@ backend/ingest.py
 Ingests Indian legal corpus into ChromaDB:
 1. Constitution of India:
    - Reads data/constitution.pdf using PyMuPDF.
+   - Cleans Wingdings/Private-Use glyphs and inline footnote markers.
    - Splits into one chunk per Article using regex patterns like
-     '21. Protection of life and personal liberty'.
+     '21. Protection of life and personal liberty' or
+     '368. 1[Power of Parliament to amend the Constitution...'
    - Stores metadata: {type: 'constitution', article_number, article_title}.
    - Splits any Article over 500 words into sub-chunks with identical metadata.
+   - Asserts >= MIN_CONSTITUTION_ARTICLES, all CANARY_ARTICLES present, and
+     extracted article headings equal indexed article headings.
 2. Landmark Judgments:
    - Reads every PDF in data/judgments/ (or data/judgements/).
    - Strips running headers, footers, and page numbers.
    - Splits into chunks of ~300 to 500 words on paragraph boundaries (never mid-paragraph).
    - Stores metadata: {type: 'judgment', case_name, year, page}.
+   - Loads case metadata from data/manifest.json when present.
 3. Persistent Vector Store:
    - Stores chunks in persistent ChromaDB at backend/chroma_db.
    - Uses Chroma's default embedding function (all-MiniLM-L6-v2 via ONNX).
    - Safe to re-run without duplicates (deterministic IDs with upsert).
 4. Reporting:
-   - Prints chunk count breakdown and 5 random samples at the end.
+   - Prints chunk count breakdown, Constitution ratio, and 5 random samples.
 """
 
-import glob
-import os
+import json
 import random
 import re
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import chromadb
 import pymupdf
-from dotenv import load_dotenv
 
-# Load environment variables
-load_dotenv()
+from backend.config import (
+    CANARY_ARTICLES,
+    CHROMA_DB_DIR,
+    COLLECTION_NAME,
+    DATA_DIR,
+    MANIFEST_PATH,
+    MIN_CONSTITUTION_ARTICLES,
+)
 
-# Base directories
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
 CONSTITUTION_PDF = DATA_DIR / "constitution.pdf"
-CHROMA_DB_DIR = BASE_DIR / "backend" / "chroma_db"
-COLLECTION_NAME = "lex_india"
 
-# Mapping for landmark cases if not specified in filename
+# Fallback mapping for landmark cases if manifest.json lacks an entry
 KNOWN_CASE_METADATA = {
-    "puttaswamy": ("Justice K. S. Puttaswamy v. Union of India", 2017),
-    "maneka": ("Maneka Gandhi v. Union of India", 1978),
-    "navtej": ("Navtej Singh Johar v. Union of India", 2018),
-    "shreya": ("Shreya Singhal v. Union of India", 2015),
-    "kesavananda": ("Kesavananda Bharati v. State of Kerala", 1973),
+    "puttaswamy": ("K. S. Puttaswamy", 2017),
+    "maneka": ("Maneka Gandhi", 1978),
+    "navtej": ("Navtej Singh Johar", 2018),
+    "shreya": ("Shreya Singhal", 2015),
+    "kesavananda": ("Kesavananda Bharati", 1973),
+    "gopalan": ("A. K. Gopalan", 1950),
+    "indira": ("Indira Nehru Gandhi", 1975),
+    "minerva": ("Minerva Mills", 1980),
+    "sawhney": ("Indra Sawhney", 1992),
+    "bommai": ("S. R. Bommai", 1994),
+    "anuradha": ("Anuradha Bhasin", 2020),
 }
 
 DISALLOWED_STARTS = (
@@ -74,10 +85,26 @@ DISALLOWED_STARTS = (
 )
 
 
+@lru_cache(maxsize=1)
+def load_manifest_judgments() -> Dict[str, Tuple[str, Optional[int]]]:
+    """Loads filename -> (case_name, year) mapping from data/manifest.json."""
+    mapping: Dict[str, Tuple[str, Optional[int]]] = {}
+    if not MANIFEST_PATH.exists():
+        return mapping
+    data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    for entry in data.get("sources", []):
+        if entry.get("type") == "judgment" and entry.get("filename"):
+            fname = Path(entry["filename"]).name.lower()
+            case_name = entry.get("case_name") or entry.get("display_title") or Path(fname).stem
+            year = entry.get("year")
+            mapping[fname] = (case_name, int(year) if year else None)
+    return mapping
+
+
 def clean_constitution_page(page: pymupdf.Page) -> str:
     """
     Cleans a page of constitution.pdf by removing running headers,
-    page numbers, and bottom editorial footnotes.
+    page numbers, bottom editorial footnotes, and Wingdings/PUA glyphs.
     """
     blocks = page.get_text("blocks")
     # Sort blocks vertically, then horizontally
@@ -87,7 +114,7 @@ def clean_constitution_page(page: pymupdf.Page) -> str:
 
     for b in blocks:
         text = b[4].strip()
-        y0, y1 = b[1], b[3]
+        y0 = b[1]
         if not text:
             continue
 
@@ -113,7 +140,9 @@ def clean_constitution_page(page: pymupdf.Page) -> str:
             ):
                 continue
 
-        clean_lines.append(b[4])
+        # Strip Wingdings / Private Use Area glyphs (e.g., \uf02a before Art. 370)
+        cleaned = re.sub(r"[\uf000-\uf0ff]", "", b[4])
+        clean_lines.append(cleaned)
 
     return "\n".join(clean_lines)
 
@@ -175,47 +204,41 @@ def split_text_into_subchunks(text: str, max_words: int = 500) -> List[str]:
     return chunks
 
 
-def ingest_constitution(pdf_path: Path) -> List[Dict[str, Any]]:
+# Matches live article headings even with:
+# - leading Wingdings/PUA glyphs or asterisk markers (e.g., Art. 370)
+# - footnote markers before the number (e.g., 2[21A.)
+# - footnote markers + newline between the number and title (e.g., 368.\n1[Power..., 334. 4[Reservation..., 338. 1[National...)
+ARTICLE_HEADING_PATTERN = re.compile(
+    r"(?:^|\n)\s*[\uf000-\uf0ff\*†‡\s]*(?:\d+\[|\*+\[)?(\d+[A-Z]?)\.\s*(?:\n\s*)?(?:\d+\[|\*+\[)?([A-Za-z][\s\S]{1,250}?)\s*(?:\]\s*)?[.—]\s*(?:—|\s)*",
+    re.MULTILINE,
+)
+
+
+def extract_constitution_articles(pdf_path: Path) -> List[Tuple[str, str, str]]:
     """
-    Ingests Constitution of India PDF, extracts all Articles with regex,
-    and returns chunks with metadata:
-    {type: 'constitution', article_number, article_title}
+    Extracts all live Constitution articles as (article_number, article_title, article_body).
+    Fails loudly if the PDF is missing or required articles cannot be parsed.
     """
     if not pdf_path.exists():
-        print(f"[!] Constitution PDF not found at {pdf_path}")
-        return []
+        raise FileNotFoundError(f"Constitution PDF not found at {pdf_path}")
 
-    print(f"[*] Reading Constitution from {pdf_path}...")
-    doc = pymupdf.open(pdf_path)
+    with pymupdf.open(pdf_path) as doc:
+        # Page 33 (index 32) starts Part I (Article 1); page 283 (index 282) contains Article 395
+        start_page = 32
+        end_page = 283
 
-    # In constitution.pdf:
-    # Page 33 (index 32) starts Part I (Article 1)
-    # Page 283 (index 282) contains Article 395 (Repeals)
-    # Page 284 starts FIRST SCHEDULE
-    start_page = 32
-    end_page = 283
+        full_text = ""
+        for pno in range(start_page, end_page):
+            full_text += clean_constitution_page(doc[pno]) + "\n"
 
-    full_text = ""
-    for pno in range(start_page, end_page):
-        full_text += clean_constitution_page(doc[pno]) + "\n"
-
-    # Regex pattern to match articles:
-    # E.g.: '21. Protection of life and personal liberty.—'
-    # Or '2[21A. Right to education.—'
-    art_pattern = re.compile(
-        r"(?:^|\n)\s*(?:\d+\[|\*+\[)?(\d+[A-Z]?)\.\s+([A-Za-z][\s\S]{1,250}?)\s*[.—]\s*(?:—|\s)*",
-        re.MULTILINE,
-    )
-
-    matches = list(art_pattern.finditer(full_text))
-    articles = []
+    matches = list(ARTICLE_HEADING_PATTERN.finditer(full_text))
+    articles: List[Tuple[str, str, str]] = []
 
     for i, m in enumerate(matches):
         art_num = m.group(1)
         art_title = re.sub(r"\s+", " ", m.group(2)).strip()
         low = art_title.lower()
 
-        # Skip editorial annotations and footnotes
         if low.startswith(DISALLOWED_STARTS):
             continue
         if (
@@ -229,12 +252,62 @@ def ingest_constitution(pdf_path: Path) -> List[Dict[str, Any]]:
 
         start_pos = m.start()
         end_pos = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
-        art_body = full_text[start_pos:end_pos].strip()
-
-        # Clean excess blank lines
-        art_body = re.sub(r"\n{3,}", "\n\n", art_body)
+        art_body = re.sub(r"\n{3,}", "\n\n", full_text[start_pos:end_pos].strip())
 
         articles.append((art_num, art_title, art_body))
+
+    return articles
+
+
+def assert_constitution_articles(
+    extracted_numbers: Sequence[str],
+    indexed_numbers: Optional[Sequence[str]] = None,
+    min_articles: int = MIN_CONSTITUTION_ARTICLES,
+    canary_articles: Sequence[str] = CANARY_ARTICLES,
+) -> None:
+    """
+    Fails loudly if:
+    - Fewer than `min_articles` unique articles were extracted
+    - Any article in `canary_articles` is missing
+    - Extracted unique article headings do not match indexed unique articles
+    """
+    extracted_set = set(extracted_numbers)
+
+    missing_canary = [a for a in canary_articles if a not in extracted_set]
+    if missing_canary:
+        raise AssertionError(
+            f"Constitution ingest failed: missing canary article(s): {missing_canary}. "
+            f"Extracted {len(extracted_set)} unique articles."
+        )
+
+    if len(extracted_set) < min_articles:
+        raise AssertionError(
+            f"Constitution ingest failed: extracted {len(extracted_set)} unique articles, "
+            f"expected at least {min_articles}."
+        )
+
+    if indexed_numbers is not None:
+        indexed_set = set(indexed_numbers)
+        missing_in_index = sorted(extracted_set - indexed_set)
+        extra_in_index = sorted(indexed_set - extracted_set)
+        if missing_in_index or extra_in_index or len(extracted_set) != len(indexed_set):
+            raise AssertionError(
+                f"Constitution ingest mismatch: extracted {len(extracted_set)} unique articles, "
+                f"indexed {len(indexed_set)}. Missing in index: {missing_in_index}. "
+                f"Unexpected in index: {extra_in_index}."
+            )
+
+
+def ingest_constitution(pdf_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Ingests Constitution of India PDF, extracts all live Articles with regex,
+    and returns (chunks, extracted_article_numbers).
+    """
+    print(f"[*] Reading Constitution from {pdf_path}...")
+    articles = extract_constitution_articles(pdf_path)
+    extracted_numbers = [art_num for art_num, _, _ in articles]
+
+    assert_constitution_articles(extracted_numbers)
 
     chunks: List[Dict[str, Any]] = []
     split_count = 0
@@ -274,7 +347,7 @@ def ingest_constitution(pdf_path: Path) -> List[Dict[str, Any]]:
         f"[+] Ingested Constitution: {len(articles)} Articles parsed, "
         f"{split_count} articles split into sub-chunks, {len(chunks)} total chunks."
     )
-    return chunks
+    return chunks, extracted_numbers
 
 
 def clean_judgment_page(page: pymupdf.Page) -> str:
@@ -329,16 +402,19 @@ def clean_judgment_page(page: pymupdf.Page) -> str:
 
 def derive_case_metadata(file_path: Path) -> Tuple[str, Optional[int]]:
     """
-    Derives case name and year from the PDF filename and known landmark metadata.
+    Derives case name and year from data/manifest.json first,
+    then falls back to PDF filename and known landmark metadata.
     """
+    manifest_map = load_manifest_judgments()
+    if file_path.name.lower() in manifest_map:
+        return manifest_map[file_path.name.lower()]
+
     stem = file_path.stem
     lower_stem = stem.lower()
 
-    # Extract year from filename if present
     year_match = re.search(r"(19\d{2}|20\d{2})", stem)
     year = int(year_match.group(1)) if year_match else None
 
-    # Clean name by replacing underscores with spaces and stripping year
     clean_name = re.sub(r"[_\-]+", " ", stem)
     clean_name = re.sub(r"\b(19\d{2}|20\d{2})\b", "", clean_name).strip()
     clean_name = " ".join(
@@ -347,155 +423,149 @@ def derive_case_metadata(file_path: Path) -> Tuple[str, Optional[int]]:
     if clean_name.startswith("K S "):
         clean_name = "K. S. " + clean_name[4:]
 
-    # Fallback to known landmark cases if year not in filename
-    if year is None:
-        for key, meta in KNOWN_CASE_METADATA.items():
-            if key in lower_stem:
+    for key, meta in KNOWN_CASE_METADATA.items():
+        if key in lower_stem:
+            clean_name = meta[0]
+            if year is None:
                 year = meta[1]
-                break
+            break
 
     return clean_name, year
 
 
-def ingest_judgment(pdf_path: Path) -> List[Dict[str, Any]]:
+def ingest_judgment(pdf_path: Path, max_words: int = 500) -> List[Dict[str, Any]]:
     """
     Reads a judgment PDF, removes headers/footers/page numbers,
-    and splits into chunks of ~300 to 500 words on paragraph boundaries
+    and splits into chunks of ~300 to `max_words` words on paragraph boundaries
     (never mid-paragraph). Returns chunks with metadata:
     {type: 'judgment', case_name, year, page}
     """
     case_name, year = derive_case_metadata(pdf_path)
     safe_case_id = re.sub(r"[^a-zA-Z0-9]+", "_", case_name.lower()).strip("_")
 
-    doc = pymupdf.open(pdf_path)
-    chunks: List[Dict[str, Any]] = []
+    with pymupdf.open(pdf_path) as doc:
+        total_pages = len(doc)
+        chunks: List[Dict[str, Any]] = []
 
-    curr_paragraphs: List[str] = []
-    curr_words = 0
-    chunk_start_page = 1
-    chunk_index = 1
+        curr_paragraphs: List[str] = []
+        curr_words = 0
+        chunk_start_page = 1
+        chunk_index = 1
+        min_words = max(280, int(max_words * 0.56))
 
-    for pno in range(len(doc)):
-        page_num = pno + 1
-        page_text = clean_judgment_page(doc[pno])
+        for pno in range(total_pages):
+            page_num = pno + 1
+            page_text = clean_judgment_page(doc[pno])
 
-        # Paragraphs are separated by double newlines or block breaks
-        paragraphs = [p.strip() for p in page_text.split("\n\n") if p.strip()]
+            # Paragraphs are separated by double newlines or block breaks
+            paragraphs = [p.strip() for p in page_text.split("\n\n") if p.strip()]
 
-        for p in paragraphs:
-            p_words = len(p.split())
-            if not p_words:
-                continue
+            for p in paragraphs:
+                p_words = len(p.split())
+                if not p_words:
+                    continue
 
-            if curr_words == 0:
-                chunk_start_page = page_num
-
-            # If adding this paragraph stays within target 500 words:
-            if curr_words + p_words <= 500:
-                curr_paragraphs.append(p)
-                curr_words += p_words
-            else:
-                # Adding p would exceed 500 words.
-                # If current chunk has reached reasonable chunk size (>= 280 words), finalize it:
-                if curr_words >= 280:
-                    chunk_text = "\n\n".join(curr_paragraphs)
-                    chunk_id = f"judg_{safe_case_id}_p{chunk_start_page}_c{chunk_index}"
-                    chunks.append(
-                        {
-                            "id": chunk_id,
-                            "text": chunk_text,
-                            "metadata": {
-                                "type": "judgment",
-                                "case_name": case_name,
-                                "year": year if year is not None else 0,
-                                "page": chunk_start_page,
-                            },
-                        }
-                    )
-                    chunk_index += 1
-                    curr_paragraphs = [p]
-                    curr_words = p_words
+                if curr_words == 0:
                     chunk_start_page = page_num
-                elif curr_words == 0:
-                    # Single paragraph > 500 words: keep paragraph intact ("never mid-paragraph"!)
-                    chunk_id = f"judg_{safe_case_id}_p{chunk_start_page}_c{chunk_index}"
-                    chunks.append(
-                        {
-                            "id": chunk_id,
-                            "text": p,
-                            "metadata": {
-                                "type": "judgment",
-                                "case_name": case_name,
-                                "year": year if year is not None else 0,
-                                "page": chunk_start_page,
-                            },
-                        }
-                    )
-                    chunk_index += 1
-                    curr_paragraphs = []
-                    curr_words = 0
+
+                if curr_words + p_words <= max_words:
+                    curr_paragraphs.append(p)
+                    curr_words += p_words
                 else:
-                    # Current chunk is small (<280 words) and adding p overflows 500:
-                    # Close current chunk on paragraph boundary and start new one with p
-                    chunk_text = "\n\n".join(curr_paragraphs)
-                    chunk_id = f"judg_{safe_case_id}_p{chunk_start_page}_c{chunk_index}"
-                    chunks.append(
-                        {
-                            "id": chunk_id,
-                            "text": chunk_text,
-                            "metadata": {
-                                "type": "judgment",
-                                "case_name": case_name,
-                                "year": year if year is not None else 0,
-                                "page": chunk_start_page,
-                            },
-                        }
-                    )
-                    chunk_index += 1
-                    curr_paragraphs = [p]
-                    curr_words = p_words
-                    chunk_start_page = page_num
+                    if curr_words >= min_words:
+                        chunk_text = "\n\n".join(curr_paragraphs)
+                        chunk_id = f"judg_{safe_case_id}_p{chunk_start_page}_c{chunk_index}"
+                        chunks.append(
+                            {
+                                "id": chunk_id,
+                                "text": chunk_text,
+                                "metadata": {
+                                    "type": "judgment",
+                                    "case_name": case_name,
+                                    "year": year if year is not None else 0,
+                                    "page": chunk_start_page,
+                                },
+                            }
+                        )
+                        chunk_index += 1
+                        curr_paragraphs = [p]
+                        curr_words = p_words
+                        chunk_start_page = page_num
+                    elif curr_words == 0:
+                        chunk_id = f"judg_{safe_case_id}_p{chunk_start_page}_c{chunk_index}"
+                        chunks.append(
+                            {
+                                "id": chunk_id,
+                                "text": p,
+                                "metadata": {
+                                    "type": "judgment",
+                                    "case_name": case_name,
+                                    "year": year if year is not None else 0,
+                                    "page": chunk_start_page,
+                                },
+                            }
+                        )
+                        chunk_index += 1
+                        curr_paragraphs = []
+                        curr_words = 0
+                    else:
+                        chunk_text = "\n\n".join(curr_paragraphs)
+                        chunk_id = f"judg_{safe_case_id}_p{chunk_start_page}_c{chunk_index}"
+                        chunks.append(
+                            {
+                                "id": chunk_id,
+                                "text": chunk_text,
+                                "metadata": {
+                                    "type": "judgment",
+                                    "case_name": case_name,
+                                    "year": year if year is not None else 0,
+                                    "page": chunk_start_page,
+                                },
+                            }
+                        )
+                        chunk_index += 1
+                        curr_paragraphs = [p]
+                        curr_words = p_words
+                        chunk_start_page = page_num
 
-    # Flush remaining paragraphs
-    if curr_paragraphs:
-        chunk_text = "\n\n".join(curr_paragraphs)
-        chunk_id = f"judg_{safe_case_id}_p{chunk_start_page}_c{chunk_index}"
-        chunks.append(
-            {
-                "id": chunk_id,
-                "text": chunk_text,
-                "metadata": {
-                    "type": "judgment",
-                    "case_name": case_name,
-                    "year": year if year is not None else 0,
-                    "page": chunk_start_page,
-                },
-            }
-        )
+        if curr_paragraphs:
+            chunk_text = "\n\n".join(curr_paragraphs)
+            chunk_id = f"judg_{safe_case_id}_p{chunk_start_page}_c{chunk_index}"
+            chunks.append(
+                {
+                    "id": chunk_id,
+                    "text": chunk_text,
+                    "metadata": {
+                        "type": "judgment",
+                        "case_name": case_name,
+                        "year": year if year is not None else 0,
+                        "page": chunk_start_page,
+                    },
+                }
+            )
 
     print(
         f"[+] Ingested Judgment: {case_name} ({year}) -> "
-        f"{len(chunks)} chunks across {len(doc)} pages."
+        f"{len(chunks)} chunks across {total_pages} pages."
     )
     return chunks
 
 
 def find_judgment_pdfs() -> List[Path]:
-    """
-    Finds all judgment PDFs from data/judgments/ or data/judgements/.
-    """
+    """Finds all judgment PDFs from data/judgments/ or data/judgements/."""
     paths = []
     for d in [DATA_DIR / "judgments", DATA_DIR / "judgements"]:
         if d.exists() and d.is_dir():
             paths.extend(d.glob("*.pdf"))
 
-    # Return unique sorted paths
-    unique_paths = sorted(list({p.resolve() for p in paths}))
-    return unique_paths
+    return sorted(list({p.resolve() for p in paths}))
 
 
 def store_in_chromadb(
-    chunks: List[Dict[str, Any]], db_path: Path, collection_name: str = COLLECTION_NAME
+    chunks: List[Dict[str, Any]],
+    db_path: Path,
+    collection_name: str = COLLECTION_NAME,
+    rebuild: bool = False,
 ) -> chromadb.Collection:
     """
     Stores chunks in persistent ChromaDB collection using default embedding function.
@@ -505,7 +575,12 @@ def store_in_chromadb(
     db_path.mkdir(parents=True, exist_ok=True)
     client = chromadb.PersistentClient(path=str(db_path))
 
-    # Chroma's default embedding function is used when none is explicitly passed
+    if rebuild:
+        existing_names = {getattr(c, "name", c) for c in client.list_collections()}
+        if collection_name in existing_names:
+            client.delete_collection(name=collection_name)
+            print(f"[*] Rebuilding collection '{collection_name}' from scratch...")
+
     collection = client.get_or_create_collection(name=collection_name)
 
     print(f"[*] Storing {len(chunks)} chunks in collection '{collection_name}' (batch size: 100)...")
@@ -517,21 +592,33 @@ def store_in_chromadb(
         documents = [c["text"] for c in batch]
         metadatas = [c["metadata"] for c in batch]
 
-        # collection.upsert ensures safety to re-run without duplicates
         collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
 
     print(f"[✓] Upsert complete. Total items in '{collection_name}': {collection.count()}")
     return collection
 
 
+def verify_indexed_constitution(
+    collection: chromadb.Collection, extracted_numbers: List[str]
+) -> None:
+    """Asserts that every extracted article heading is present in ChromaDB."""
+    stored = collection.get(where={"type": "constitution"}, include=["metadatas"])
+    indexed_numbers = [
+        str(m.get("article_number", "")) for m in (stored.get("metadatas") or [])
+    ]
+    assert_constitution_articles(extracted_numbers, indexed_numbers=indexed_numbers)
+    print(
+        f"[✓] Constitution verified in ChromaDB: {len(set(indexed_numbers))} unique articles "
+        f"(extracted={len(set(extracted_numbers))}, all canary articles present)."
+    )
+
+
 def print_summary_and_samples(chunks: List[Dict[str, Any]], collection: chromadb.Collection) -> None:
-    """
-    Prints chunk counts and 5 random samples at the end.
-    """
+    """Prints chunk counts, Constitution ratio, and 5 random samples."""
     const_chunks = [c for c in chunks if c["metadata"].get("type") == "constitution"]
     judg_chunks = [c for c in chunks if c["metadata"].get("type") == "judgment"]
+    const_ratio = len(const_chunks) / len(chunks) if chunks else 0.0
 
-    # Judgment breakdown
     cases_breakdown: Dict[str, int] = {}
     for c in judg_chunks:
         c_name = c["metadata"].get("case_name", "Unknown")
@@ -542,10 +629,10 @@ def print_summary_and_samples(chunks: List[Dict[str, Any]], collection: chromadb
     print("=" * 70)
     print(f"Total Chunks Prepared:      {len(chunks)}")
     print(f"ChromaDB Collection Count:  {collection.count()}")
-    print(f"  • Constitution Chunks:    {len(const_chunks)}")
-    print(f"  • Judgment Chunks:        {len(judg_chunks)}")
+    print(f"  • Constitution Chunks:    {len(const_chunks)} ({const_ratio * 100:.1f}%)")
+    print(f"  • Judgment Chunks:        {len(judg_chunks)} ({(1 - const_ratio) * 100:.1f}%)")
     print("\nJudgment Breakdown by Case:")
-    for case, count in cases_breakdown.items():
+    for case, count in sorted(cases_breakdown.items()):
         print(f"  - {case}: {count} chunks")
 
     print("\n" + "=" * 70)
@@ -583,8 +670,8 @@ def main():
 
     all_chunks: List[Dict[str, Any]] = []
 
-    # 1. Ingest Constitution
-    const_chunks = ingest_constitution(CONSTITUTION_PDF)
+    # 1. Ingest Constitution (fails loudly if < MIN_CONSTITUTION_ARTICLES or canary missing)
+    const_chunks, extracted_articles = ingest_constitution(CONSTITUTION_PDF)
     all_chunks.extend(const_chunks)
 
     # 2. Ingest Judgments
@@ -595,13 +682,15 @@ def main():
         all_chunks.extend(judg_chunks)
 
     if not all_chunks:
-        print("[!] No chunks extracted. Please verify data/ directory contents.")
-        return
+        raise RuntimeError("No chunks extracted. Please verify data/ directory contents.")
 
-    # 3. Store in persistent ChromaDB collection
-    collection = store_in_chromadb(all_chunks, CHROMA_DB_DIR, COLLECTION_NAME)
+    # 3. Store in persistent ChromaDB collection (full rebuild keeps index clean)
+    collection = store_in_chromadb(all_chunks, CHROMA_DB_DIR, COLLECTION_NAME, rebuild=True)
 
-    # 4. Print chunk counts and 5 random samples
+    # 4. Assert extracted == indexed Constitution articles
+    verify_indexed_constitution(collection, extracted_articles)
+
+    # 5. Print summary and samples
     print_summary_and_samples(all_chunks, collection)
 
 

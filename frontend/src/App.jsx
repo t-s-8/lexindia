@@ -15,7 +15,7 @@ import {
   ArrowRight
 } from 'lucide-react';
 
-const API_BASE = 'http://localhost:8000';
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
 
 const EXAMPLE_QUESTIONS = [
   "Is the right to privacy a fundamental right?",
@@ -99,7 +99,7 @@ export default function App() {
       setMessages((prev) => [...prev, assistantMessage]);
     } catch (err) {
       console.error("API Error:", err);
-      setError(err.message || "Failed to reach LexIndia backend. Please ensure the server is running on port 8000.");
+      setError(err.message || `Failed to reach LexIndia backend at ${API_BASE}. Please ensure the server is running.`);
     } finally {
       setIsLoading(false);
     }
@@ -146,7 +146,7 @@ export default function App() {
   };
 
   // Renders markdown-like text with clickable citation badges [1], [2]
-  const renderFormattedAnswer = (text, msgId, sources) => {
+  const renderFormattedAnswer = (text, msgId, sources, refused) => {
     if (!text) return null;
 
     // Split text keeping bracketed citations [1], [2], etc.
@@ -161,20 +161,23 @@ export default function App() {
             const matchedSrc =
               sources?.find((s) => (s.citation_number || 0) === num) ||
               (num >= 1 && num <= (sources?.length || 0) ? sources[num - 1] : null);
-            const isValid = !!matchedSrc;
+            const isValid = !!matchedSrc && !refused;
 
             return (
               <button
                 key={index}
+                type="button"
+                disabled={!isValid}
+                aria-label={isValid ? `View source ${num}: ${matchedSrc?.title}` : `Invalid citation ${num}: not found in retrieved sources`}
                 onClick={() => isValid && handleCitationClick(msgId, num)}
-                title={isValid ? `View source [${num}]: ${matchedSrc?.title}` : `Source [${num}]`}
-                className={`inline-flex items-center justify-center px-1.5 py-0.2 mx-0.5 text-xs font-sans font-semibold rounded transition-all duration-150 transform hover:scale-110 align-baseline cursor-pointer ${
+                title={isValid ? `View source [${num}]: ${matchedSrc?.title}` : `Invalid citation [${num}] — not found in retrieved sources`}
+                className={`inline-flex items-center justify-center px-1.5 py-0.2 mx-0.5 text-xs font-sans font-semibold rounded transition-all duration-150 align-baseline ${
                   isValid
-                    ? 'bg-gold-500/20 text-gold-300 border border-gold-500/40 hover:bg-gold-500 hover:text-navy-950 shadow-sm'
-                    : 'bg-slate-800 text-slate-400 border border-slate-700'
+                    ? 'bg-gold-500/20 text-gold-300 border border-gold-500/40 hover:bg-gold-500 hover:text-navy-950 hover:scale-110 transform cursor-pointer shadow-sm'
+                    : 'bg-red-950/80 text-red-300 border border-dashed border-red-500/70 cursor-not-allowed line-through decoration-red-400/70'
                 }`}
               >
-                [{num}]
+                {isValid ? `[${num}]` : `[${num}!]`}
               </button>
             );
           }
@@ -239,7 +242,7 @@ export default function App() {
               Constitutional Intelligence at Your Fingertips
             </h2>
             <p className="text-slate-300 text-sm sm:text-base max-w-lg mb-8 leading-relaxed font-editorial">
-              Ask legal questions grounded strictly in the <strong className="text-gold-300 font-semibold">Constitution of India</strong> (446+ Articles) and foundational <strong className="text-gold-300 font-semibold">Supreme Court judgments</strong> with verified citations.
+              Ask legal questions grounded strictly in the <strong className="text-gold-300 font-semibold">Constitution of India</strong> (450 Articles) and landmark <strong className="text-gold-300 font-semibold">Supreme Court judgments</strong> with verified citations.
             </p>
 
             {/* 3 EXAMPLE QUESTION CHIPS */}
@@ -302,10 +305,19 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center gap-2">
-                        {msg.citationsValid && (
+                        {!msg.refused && msg.citationsValid && (
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                             <CheckCircle2 className="w-3 h-3" />
                             Verified Citations
+                          </span>
+                        )}
+                        {!msg.refused && msg.citationsValid === false && (
+                          <span
+                            role="status"
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/40"
+                          >
+                            <AlertTriangle className="w-3 h-3" />
+                            Invalid / Missing Citation
                           </span>
                         )}
                         {msg.refused && (
@@ -320,9 +332,23 @@ export default function App() {
                       </div>
                     </div>
 
+                    {/* Invalid Citation Warning Banner */}
+                    {!msg.refused && msg.citationsValid === false && (
+                      <div
+                        role="alert"
+                        className="mb-4 rounded-xl bg-red-950/60 border border-red-500/40 px-3.5 py-2.5 text-xs sm:text-sm text-red-200 flex items-start gap-2"
+                      >
+                        <AlertTriangle className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
+                        <span>
+                          <strong className="text-red-300 font-semibold">Unverified citation detected:</strong>{' '}
+                          This answer contains a citation marker that does not match any retrieved source (or is missing citations). Do not treat it as verified.
+                        </span>
+                      </div>
+                    )}
+
                     {/* Formatted Answer with Clickable Citations */}
                     <div className="mb-4">
-                      {renderFormattedAnswer(msg.answer, msg.id, msg.sources)}
+                      {renderFormattedAnswer(msg.answer, msg.id, msg.sources, msg.refused)}
                     </div>
 
                     {/* RELEVANT SOURCE CARDS ACCORDION */}
