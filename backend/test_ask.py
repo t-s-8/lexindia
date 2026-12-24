@@ -18,6 +18,7 @@ Run with:
     pytest backend/test_ask.py -v
 """
 
+import json
 from collections import Counter
 from datetime import datetime, timezone
 import time
@@ -47,16 +48,35 @@ client = TestClient(app)
 
 @pytest.fixture(autouse=True)
 def _reset_rate_and_quota_state():
-    """Keep per-IP, daily, and in-flight counters isolated per test."""
+    """Keep per-IP, daily, in-flight, and LRU cache isolated per test."""
     main_mod.ip_request_history.clear()
+    main_mod.answer_cache.clear()
     main_mod.daily_groq_date = None
     main_mod.daily_groq_count = 0
     main_mod.in_flight_groq_calls = 0
     yield
     main_mod.ip_request_history.clear()
+    main_mod.answer_cache.clear()
     main_mod.daily_groq_date = None
     main_mod.daily_groq_count = 0
     main_mod.in_flight_groq_calls = 0
+
+
+def _parse_sse_events(body: str):
+    events = []
+    for block in body.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
 
 
 # ---------------------------------------------------------------------------
@@ -220,25 +240,99 @@ def test_nonexistent_article_500_is_refused():
 
 
 def test_invalid_citation_sets_citations_valid_false():
-    fake_choice = MagicMock()
-    fake_choice.message.content = "Right to remedies is guaranteed under Article 32 [99]."
-    fake_resp = MagicMock()
-    fake_resp.choices = [fake_choice]
-
-    fake_groq = MagicMock()
-    fake_groq.chat.completions.create.return_value = fake_resp
-
-    with patch.object(main_mod, "Groq", return_value=fake_groq):
-        res = client.post("/ask", json={"question": "What is Article 32?"})
+    with patch.object(
+        main_mod,
+        "stream_groq_answer",
+        return_value=iter(["Basic structure limits amending power [99]."]),
+    ):
+        res = client.post("/ask", json={"question": "What is the basic structure doctrine?"})
 
     assert res.status_code == 200
     data = res.json()
     assert data["refused"] is False
     assert data["citations_valid"] is False
+    # Invalid citations must NOT be cached
+    assert main_mod._cache_get("What is the basic structure doctrine?") is None
+
+
+def test_direct_article_skips_groq_and_returns_source_card():
+    with patch.object(main_mod, "stream_groq_answer") as mock_stream:
+        res = client.post("/ask", json={"question": "What is Article 32?"})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["refused"] is False
+    assert data["citations_valid"] is True
+    assert data["direct_article"] is True
+    assert data["sources"][0]["metadata"]["article_number"] == "32"
+    assert "[1]" in data["answer"]
+    mock_stream.assert_not_called()
+    assert main_mod.daily_groq_count == 0
+
+
+def test_lru_cache_hit_and_eviction():
+    # First call populates cache without hitting Groq (exact article)
+    r1 = client.post("/ask", json={"question": "What is Article 21?"})
+    assert r1.status_code == 200
+    assert r1.json()["cached"] is False
+
+    # Normalized repeat hits cache immediately
+    r2 = client.post("/ask", json={"question": "  what is article 21  "})
+    assert r2.status_code == 200
+    assert r2.json()["cached"] is True
+    assert r2.json()["answer"] == r1.json()["answer"]
+
+    # Eviction caps cache at ANSWER_CACHE_MAX (50)
+    main_mod.answer_cache.clear()
+    for i in range(main_mod.ANSWER_CACHE_MAX + 5):
+        main_mod._cache_put(f"question {i}", {"answer": str(i)})
+    assert len(main_mod.answer_cache) == main_mod.ANSWER_CACHE_MAX
+    assert main_mod._cache_get("question 0") is None
+    assert main_mod._cache_get(f"question {main_mod.ANSWER_CACHE_MAX + 4}") is not None
+
+
+def test_sse_stream_emits_status_tokens_and_done():
+    with patch.object(
+        main_mod,
+        "stream_groq_answer",
+        return_value=iter(["Basic ", "structure ", "doctrine [1]."]),
+    ):
+        res = client.post(
+            "/ask",
+            json={"question": "What is the basic structure doctrine?"},
+            headers={"Accept": "text/event-stream"},
+        )
+    assert res.status_code == 200
+    assert "text/event-stream" in res.headers.get("content-type", "")
+    events = _parse_sse_events(res.text)
+    stages = [d.get("stage") for name, d in events if name == "status"]
+    tokens = [d.get("text") for name, d in events if name == "token"]
+    dones = [d for name, d in events if name == "done"]
+    assert stages == ["searching", "writing"]
+    assert "".join(tokens) == "Basic structure doctrine [1]."
+    assert len(dones) == 1
+    assert dones[0]["citations_valid"] is True
+    assert dones[0]["sources"]
+
+
+def test_stream_groq_answer_strips_split_think_tags():
+    def _make_chunk(text):
+        c = MagicMock()
+        c.choices = [MagicMock()]
+        c.choices[0].delta.content = text
+        return c
+
+    fake_client = MagicMock()
+    fake_client.chat.completions.create.return_value = iter([
+        _make_chunk("<thi"),
+        _make_chunk("nk>secret reasoning"),
+        _make_chunk("</think>Visible answer [1]."),
+    ])
+    with patch.object(main_mod, "Groq", return_value=fake_client):
+        out = "".join(main_mod.stream_groq_answer("ctx", "q"))
+    assert out == "Visible answer [1]."
 
 
 def test_per_ip_rate_limit_enforces_5_per_minute_and_prunes_empty_ips():
-    # Seed a stale IP entry and verify pruning removes it
     main_mod.ip_request_history["stale.ip"] = [time.time() - main_mod.RATE_LIMIT_WINDOW_SECS - 10]
 
     for _ in range(main_mod.RATE_LIMIT_REQUESTS):
@@ -260,23 +354,23 @@ def test_daily_groq_limit_returns_429_with_retry_after_and_skips_refusals():
     assert res_refused.json()["refused"] is True
     assert main_mod.daily_groq_count == 0
 
-    # At limit (80), /ask returns 429 with Retry-After and does not call Groq
+    # At limit (80), non-cached doctrine /ask returns 429 with Retry-After and does not call Groq
     main_mod.daily_groq_date = datetime.now(timezone.utc).date()
     main_mod.daily_groq_count = main_mod.DAILY_GROQ_LIMIT
-    with patch.object(main_mod, "Groq") as mock_groq:
-        res_limited = client.post("/ask", json={"question": "What is Article 32?"})
+    with patch.object(main_mod, "stream_groq_answer") as mock_stream:
+        res_limited = client.post("/ask", json={"question": "What is the basic structure doctrine?"})
     assert res_limited.status_code == 429
     assert int(res_limited.headers.get("Retry-After", "0")) >= 1
-    mock_groq.assert_not_called()
+    mock_stream.assert_not_called()
 
 
 def test_in_flight_groq_cap_returns_429_above_one():
     main_mod.in_flight_groq_calls = 1
-    with patch.object(main_mod, "Groq") as mock_groq:
-        res_busy = client.post("/ask", json={"question": "What is Article 32?"})
+    with patch.object(main_mod, "stream_groq_answer") as mock_stream:
+        res_busy = client.post("/ask", json={"question": "What is the basic structure doctrine?"})
     assert res_busy.status_code == 429
     assert int(res_busy.headers.get("Retry-After", "0")) >= 1
-    mock_groq.assert_not_called()
+    mock_stream.assert_not_called()
 
 
 def test_static_ui_served_at_root():

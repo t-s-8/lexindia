@@ -36,7 +36,10 @@ All defaults live in a single place: [`backend/config.py`](backend/config.py).
 | `GROQ_API_KEY` | *(required)* | App fails loudly at startup if missing. Never commit `.env`. |
 | `GROQ_MODEL` | `qwen/qwen3.8-27b` | Primary model (defined once in `backend/config.py`). |
 | `GROQ_FALLBACK_MODEL` | `openai/gpt-oss-120b` | Used only if primary returns `model_not_found`. |
-| `TOP_K` | `6` | Number of context passages returned per query. |
+| `TOP_K` | `4` | Number of context passages returned per query. |
+| `GROQ_MAX_TOKENS` | `512` | Max generated tokens per streamed answer. |
+| `ANSWER_CACHE_MAX` | `50` | In-memory LRU cache capacity for normalized questions. |
+| `PREWARM_CACHE` | `true` | Pre-warms 10 demo questions into cache at startup. |
 | `MAX_DISTANCE` | `1.2` | Single relevance gate threshold in `backend/config.py`. |
 | `MAX_CHUNKS_PER_SOURCE` | `2` | Caps how many chunks any single judgment or article contributes to top-k. |
 | `MAX_QUESTION_CHARS` | `500` | Input validation limit for `POST /ask`. |

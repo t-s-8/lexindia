@@ -21,32 +21,36 @@ import os
 import re
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Generator, Iterator, List, Optional, Tuple
 
 import chromadb
 import groq
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from groq import Groq
 from pydantic import BaseModel
 
 from backend.config import (
+    ANSWER_CACHE_MAX,
     BASE_DIR,
     CHROMA_DB_DIR,
     COLLECTION_NAME,
+    DEMO_QUESTIONS,
     FRONTEND_ORIGIN,
     GROQ_FALLBACK_MODEL,
+    GROQ_MAX_TOKENS,
     GROQ_MODEL,
     MANIFEST_PATH,
     MAX_CHUNKS_PER_SOURCE,
     MAX_DISTANCE,
     MAX_QUESTION_CHARS,
+    PREWARM_CACHE,
     TOP_K,
     get_groq_api_key,
     require_groq_api_key,
@@ -76,9 +80,83 @@ def get_collection() -> chromadb.Collection:
     return collection
 
 
+def _warm_embedding_model(coll: chromadb.Collection) -> None:
+    """Eagerly loads ChromaDB's local ONNX MiniLM model into RAM during startup."""
+    t0 = time.perf_counter()
+    coll.query(query_texts=["constitution"], n_results=1, include=[])
+    logger.info(f"Embedding model warmed up in {time.perf_counter() - t0:.2f}s")
+
+
+def _prewarm_demo_cache(coll: chromadb.Collection) -> None:
+    """Pre-computes likely demo questions into the in-memory LRU cache at startup."""
+    warmed = 0
+    for q in DEMO_QUESTIONS:
+        if _cache_get(q) is not None:
+            continue
+        try:
+            selected_chunks, best_distance, missing_article = retrieve_sources(
+                coll,
+                q,
+                top_k=TOP_K,
+                max_per_source=MAX_CHUNKS_PER_SOURCE,
+            )
+            if (
+                missing_article
+                or not selected_chunks
+                or best_distance is None
+                or best_distance > MAX_DISTANCE
+            ):
+                _cache_put(
+                    q,
+                    {
+                        "answer": REFUSAL_MESSAGE,
+                        "sources": [],
+                        "refused": True,
+                        "citations_valid": True,
+                        "best_distance": best_distance,
+                        "direct_article": False,
+                    },
+                )
+                warmed += 1
+                continue
+
+            direct = build_direct_article_result(q, selected_chunks, best_distance)
+            if direct is not None:
+                _cache_put(q, direct)
+                warmed += 1
+                continue
+
+            # Doctrine demo questions call Groq once during boot (respecting daily counter)
+            sources = _build_source_items(selected_chunks)
+            context_blocks = _build_context_blocks(sources)
+            _acquire_groq_slot()
+            try:
+                answer = "".join(stream_groq_answer(context_blocks, q)).strip()
+            finally:
+                _release_groq_slot()
+
+            refused, citations_valid = evaluate_citations(answer, len(sources))
+            if citations_valid:
+                _cache_put(
+                    q,
+                    {
+                        "answer": answer,
+                        "sources": [] if refused else [s.model_dump() for s in sources],
+                        "refused": refused,
+                        "citations_valid": citations_valid,
+                        "best_distance": best_distance,
+                        "direct_article": False,
+                    },
+                )
+                warmed += 1
+        except Exception as e:
+            logger.warning(f"Startup cache pre-warm skipped for '{q}': {e}")
+    logger.info(f"Pre-warmed {warmed}/{len(DEMO_QUESTIONS)} demo questions into LRU cache")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Loud startup check for Groq API key and ChromaDB readiness."""
+    """Loud startup check, eager embedding model load, and demo cache pre-warm."""
     try:
         require_groq_api_key()
     except RuntimeError:
@@ -89,7 +167,8 @@ async def lifespan(_app: FastAPI):
 
     logger.info(
         f"Starting LexIndia | model={GROQ_MODEL} | fallback={GROQ_FALLBACK_MODEL} "
-        f"| top_k={TOP_K} | max_distance={MAX_DISTANCE} | max_chunks_per_source={MAX_CHUNKS_PER_SOURCE}"
+        f"| top_k={TOP_K} | max_tokens={GROQ_MAX_TOKENS} | max_distance={MAX_DISTANCE} "
+        f"| max_chunks_per_source={MAX_CHUNKS_PER_SOURCE} | cache_max={ANSWER_CACHE_MAX}"
     )
 
     try:
@@ -102,6 +181,9 @@ async def lifespan(_app: FastAPI):
             )
         else:
             logger.info(f"ChromaDB ready: collection='{COLLECTION_NAME}', total_chunks={count}")
+            _warm_embedding_model(coll)
+            if PREWARM_CACHE:
+                _prewarm_demo_cache(coll)
     except Exception as e:
         logger.critical(f"ChromaDB startup check failed: {e}")
 
@@ -210,6 +292,35 @@ def _release_groq_slot() -> None:
     global in_flight_groq_calls
     with _groq_guard_lock:
         in_flight_groq_calls = max(0, in_flight_groq_calls - 1)
+
+
+# In-memory LRU cache for normalized questions (last ANSWER_CACHE_MAX answers)
+answer_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def normalize_question(question: str) -> str:
+    """Normalizes question text for cache lookup."""
+    return re.sub(r"\s+", " ", question.strip().lower()).rstrip("?.! ")
+
+
+def _cache_get(question: str) -> Optional[Dict[str, Any]]:
+    key = normalize_question(question)
+    with _cache_lock:
+        entry = answer_cache.get(key)
+        if entry is None:
+            return None
+        answer_cache.move_to_end(key)
+        return entry
+
+
+def _cache_put(question: str, payload: Dict[str, Any]) -> None:
+    key = normalize_question(question)
+    with _cache_lock:
+        answer_cache[key] = payload
+        answer_cache.move_to_end(key)
+        while len(answer_cache) > ANSWER_CACHE_MAX:
+            answer_cache.popitem(last=False)
 
 
 # Default case titles fallback (supplemented by data/manifest.json)
@@ -567,6 +678,226 @@ class AskResponse(BaseModel):
     refused: bool
     citations_valid: bool
     best_distance: Optional[float] = None
+    cached: bool = False
+    direct_article: bool = False
+
+
+def _build_source_items(
+    selected_chunks: List[Tuple[str, str, Dict[str, Any], Optional[float]]],
+) -> List[SourceItem]:
+    items: List[SourceItem] = []
+    for idx, (doc_id, doc_text, meta_dict, _dist) in enumerate(selected_chunks, start=1):
+        items.append(
+            SourceItem(
+                id=str(doc_id),
+                title=format_source_title(meta_dict),
+                text=doc_text,
+                metadata=meta_dict,
+                citation_number=idx,
+            )
+        )
+    return items
+
+
+def _build_context_blocks(sources: List[SourceItem]) -> str:
+    return "\n\n".join(
+        f"[{s.citation_number}] {s.title}\n{s.text}" for s in sources
+    )
+
+
+def build_direct_article_result(
+    question: str,
+    selected_chunks: List[Tuple[str, str, Dict[str, Any], Optional[float]]],
+    best_distance: Optional[float],
+) -> Optional[Dict[str, Any]]:
+    """
+    Skips LLM generation when the user asks directly about specific Constitution
+    article(s) (without naming a court case) and the article is found under MAX_DISTANCE.
+    """
+    article_nums = extract_article_numbers(question)
+    if not article_nums or match_case_names(question):
+        return None
+    if best_distance is None or best_distance > MAX_DISTANCE:
+        return None
+
+    requested = {a.upper() for a in article_nums}
+    direct_chunks = [
+        item
+        for item in selected_chunks
+        if item[2].get("type") == "constitution"
+        and str(item[2].get("article_number", "")).upper() in requested
+    ]
+    if not direct_chunks:
+        return None
+
+    sources = _build_source_items(direct_chunks)
+    sections = [
+        f"**{s.title}** [{s.citation_number}]\n\n{s.text.strip()}" for s in sources
+    ]
+    answer = "\n\n---\n\n".join(sections)
+    return {
+        "answer": answer,
+        "sources": [s.model_dump() for s in sources],
+        "refused": False,
+        "citations_valid": True,
+        "best_distance": best_distance,
+        "direct_article": True,
+    }
+
+
+def evaluate_citations(answer: str, num_sources: int) -> Tuple[bool, bool]:
+    """Returns (is_refusal, citations_valid) for a generated answer."""
+    cited_nums = [int(n) for n in re.findall(r"\[(\d+)\]", answer)]
+    valid_source_indices = set(range(1, num_sources + 1))
+
+    is_refusal = (
+        answer == REFUSAL_MESSAGE
+        or REFUSAL_MESSAGE.lower() in answer.lower()
+        or "don't have enough information in my sources" in answer.lower()
+    )
+
+    citations_valid = True
+    invalid_citations = [n for n in cited_nums if n not in valid_source_indices]
+    if invalid_citations:
+        citations_valid = False
+        logger.warning(
+            f"Answer cited invalid source numbers: {invalid_citations}. "
+            f"Valid range is 1..{num_sources}"
+        )
+
+    if not cited_nums and not is_refusal:
+        citations_valid = False
+        logger.warning("Answer has no citations and is not the refusal message.")
+
+    return is_refusal, citations_valid
+
+
+def _create_groq_stream(client: Groq, messages: List[Dict[str, str]]):
+    """Opens a Groq streaming completion, falling back if the primary model is missing."""
+    try:
+        return client.chat.completions.create(
+            model=GROQ_MODEL,
+            temperature=0,
+            max_tokens=GROQ_MAX_TOKENS,
+            stream=True,
+            messages=messages,
+        )
+    except groq.APIError as e:
+        if (
+            "model_not_found" in str(e).lower()
+            and GROQ_FALLBACK_MODEL
+            and GROQ_MODEL != GROQ_FALLBACK_MODEL
+        ):
+            logger.warning(
+                f"Configured model '{GROQ_MODEL}' not found for this key. "
+                f"Falling back to '{GROQ_FALLBACK_MODEL}'..."
+            )
+            return client.chat.completions.create(
+                model=GROQ_FALLBACK_MODEL,
+                temperature=0,
+                max_tokens=GROQ_MAX_TOKENS,
+                stream=True,
+                messages=messages,
+            )
+        raise
+
+
+def stream_groq_answer(context_blocks: str, question: str) -> Generator[str, None, None]:
+    """
+    Yields visible text tokens from Groq streaming completion while stripping
+    any <think>...</think> reasoning blocks on the fly.
+    """
+    active_key = require_groq_api_key()
+    client = Groq(api_key=active_key)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": f"Context passages:\n{context_blocks}\n\nQuestion: {question}",
+        },
+    ]
+    stream = _create_groq_stream(client, messages)
+
+    in_think = False
+    buf = ""
+    open_tag = "<think>"
+    close_tag = "</think>"
+
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta.content or ""
+        if not delta:
+            continue
+        buf += delta
+
+        while buf:
+            if in_think:
+                end_idx = buf.lower().find(close_tag)
+                if end_idx == -1:
+                    # Keep only enough tail to catch split closing tag
+                    if len(buf) > len(close_tag):
+                        buf = buf[-(len(close_tag) - 1):]
+                    break
+                buf = buf[end_idx + len(close_tag):]
+                in_think = False
+            else:
+                start_idx = buf.lower().find(open_tag)
+                if start_idx != -1:
+                    if start_idx > 0:
+                        yield buf[:start_idx]
+                    buf = buf[start_idx + len(open_tag):]
+                    in_think = True
+                    continue
+                # Hold back possible partial "<think>" prefix at end of chunk
+                hold = 0
+                low_buf = buf.lower()
+                for k in range(1, min(len(open_tag), len(buf) + 1)):
+                    if low_buf.endswith(open_tag[:k]):
+                        hold = k
+                if hold:
+                    emit = buf[:-hold]
+                    buf = buf[-hold:]
+                    if emit:
+                        yield emit
+                    break
+                yield buf
+                buf = ""
+
+    if not in_think and buf:
+        yield buf
+
+
+def _sse_event(event: str, data: Dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def _map_groq_exception(e: Exception) -> Tuple[int, str]:
+    if isinstance(e, groq.RateLimitError):
+        logger.error(f"Groq RateLimitError: {e}")
+        return status.HTTP_429_TOO_MANY_REQUESTS, "Groq API rate limit exceeded. Please try again later."
+    if isinstance(e, groq.AuthenticationError):
+        logger.error(f"Groq AuthenticationError: {e}")
+        return status.HTTP_502_BAD_GATEWAY, "Groq API authentication failed. Please verify your GROQ_API_KEY in .env."
+    if isinstance(e, groq.APITimeoutError):
+        logger.error(f"Groq APITimeoutError: {e}")
+        return status.HTTP_502_BAD_GATEWAY, "Groq API request timed out. Please retry."
+    if isinstance(e, groq.APIConnectionError):
+        logger.error(f"Groq APIConnectionError: {e}")
+        return status.HTTP_502_BAD_GATEWAY, "Failed to connect to Groq API. Please check network connectivity."
+    if isinstance(e, groq.APIError):
+        logger.error(f"Groq APIError: {e}")
+        return status.HTTP_502_BAD_GATEWAY, f"Groq API error: {getattr(e, 'message', str(e))}"
+    logger.error(f"Unexpected error calling Groq: {e}")
+    return status.HTTP_500_INTERNAL_SERVER_ERROR, "An unexpected internal error occurred during text generation."
+
+
+def _sse_response_headers() -> Dict[str, str]:
+    return {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
 
 
 @app.get("/health")
@@ -609,24 +940,19 @@ def health_check():
         )
 
 
-@app.post("/ask", response_model=AskResponse)
+@app.post("/ask")
 async def ask_question(payload: AskRequest, request: Request):
     """
     POST /ask:
-    a) Validate: strip question, reject empty or longer than MAX_QUESTION_CHARS with 400.
-    b) Retrieve top TOP_K chunks with article-number pre-filtering and per-source cap.
-    c) RELEVANCE GATE: if no results, missing requested article, or best distance > MAX_DISTANCE,
-       return refusal without calling LLM.
-    d) Build numbered context blocks.
-    e) Call Groq SDK with SYSTEM_PROMPT.
-    f) CITATION CHECK: verify [n] numbers from answer; check validity.
-    g) Return {answer, sources, refused, citations_valid, best_distance}.
+    - Returns Server-Sent Events (status / token / done / error) when client sends
+      `Accept: text/event-stream`, or JSON AskResponse otherwise.
+    - Serves cached answers from the 50-entry LRU cache immediately (0 Groq calls).
+    - Serves confident exact-article questions directly from ChromaDB (0 Groq calls).
+    - Streams Groq completion with TOP_K=4 and GROQ_MAX_TOKENS=512 for doctrine questions.
     """
-    # Rate limit check per IP
     client_ip = request.client.host if request.client else "127.0.0.1"
     check_rate_limit(client_ip)
 
-    # a) Validate question
     raw_question = payload.question
     if raw_question is None:
         raise HTTPException(
@@ -647,7 +973,27 @@ async def ask_question(payload: AskRequest, request: Request):
             detail=f"Question exceeds maximum length of {MAX_QUESTION_CHARS} characters.",
         )
 
-    # b) Retrieve diverse chunks with article-number pre-filtering
+    wants_sse = "text/event-stream" in request.headers.get("accept", "").lower()
+
+    # 1. Check in-memory LRU cache first (0 embedding/Groq cost)
+    cached_entry = _cache_get(question)
+    if cached_entry is not None:
+        done_payload = {**cached_entry, "cached": True}
+        if wants_sse:
+            def _cached_stream() -> Iterator[str]:
+                yield _sse_event("status", {"stage": "searching", "message": "Searching the corpus..."})
+                if cached_entry["answer"]:
+                    yield _sse_event("token", {"text": cached_entry["answer"]})
+                yield _sse_event("done", done_payload)
+
+            return StreamingResponse(
+                _cached_stream(),
+                media_type="text/event-stream",
+                headers=_sse_response_headers(),
+            )
+        return AskResponse(**done_payload)
+
+    # 2. Retrieve diverse chunks (article pre-filter + named-case boost + per-source cap)
     try:
         coll = get_collection()
         selected_chunks, best_distance, missing_article = retrieve_sources(
@@ -668,7 +1014,7 @@ async def ask_question(payload: AskRequest, request: Request):
         f"(Threshold: {MAX_DISTANCE}) | Selected: {len(selected_chunks)}"
     )
 
-    # c) RELEVANCE GATE
+    # 3. RELEVANCE GATE (refuse without calling Groq; cache refusal)
     if (
         missing_article
         or not selected_chunks
@@ -679,152 +1025,111 @@ async def ask_question(payload: AskRequest, request: Request):
             f"Relevance gate triggered: question='{question}', "
             f"best_distance={best_distance}, missing_article={missing_article}"
         )
-        return AskResponse(
-            answer=REFUSAL_MESSAGE,
-            sources=[],
-            refused=True,
-            citations_valid=True,
-            best_distance=best_distance,
-        )
+        refusal_payload = {
+            "answer": REFUSAL_MESSAGE,
+            "sources": [],
+            "refused": True,
+            "citations_valid": True,
+            "best_distance": best_distance,
+            "direct_article": False,
+        }
+        _cache_put(question, refusal_payload)
+        done_payload = {**refusal_payload, "cached": False}
+        if wants_sse:
+            def _refusal_stream() -> Iterator[str]:
+                yield _sse_event("status", {"stage": "searching", "message": "Searching the corpus..."})
+                yield _sse_event("token", {"text": REFUSAL_MESSAGE})
+                yield _sse_event("done", done_payload)
 
-    # d) Build numbered context blocks
-    all_candidate_sources: List[SourceItem] = []
-    context_blocks_list: List[str] = []
-
-    for idx, (doc_id, doc_text, meta_dict, _dist) in enumerate(selected_chunks, start=1):
-        title = format_source_title(meta_dict)
-
-        context_blocks_list.append(f"[{idx}] {title}\n{doc_text}")
-
-        all_candidate_sources.append(
-            SourceItem(
-                id=str(doc_id),
-                title=title,
-                text=doc_text,
-                metadata=meta_dict,
-                citation_number=idx,
+            return StreamingResponse(
+                _refusal_stream(),
+                media_type="text/event-stream",
+                headers=_sse_response_headers(),
             )
-        )
+        return AskResponse(**done_payload)
 
-    context_blocks = "\n\n".join(context_blocks_list)
+    # 4. Exact-article fast path (skip LLM completely when under MAX_DISTANCE)
+    direct_payload = build_direct_article_result(question, selected_chunks, best_distance)
+    if direct_payload is not None:
+        _cache_put(question, direct_payload)
+        done_payload = {**direct_payload, "cached": False}
+        if wants_sse:
+            def _direct_stream() -> Iterator[str]:
+                yield _sse_event("status", {"stage": "searching", "message": "Searching the corpus..."})
+                yield _sse_event("token", {"text": direct_payload["answer"]})
+                yield _sse_event("done", done_payload)
 
-    # e) Call Groq with official SDK (daily counter + in-flight cap enforced right before call)
+            return StreamingResponse(
+                _direct_stream(),
+                media_type="text/event-stream",
+                headers=_sse_response_headers(),
+            )
+        return AskResponse(**done_payload)
+
+    # 5. Prepare numbered context blocks & acquire Groq slot immediately before generation
+    sources = _build_source_items(selected_chunks)
+    context_blocks = _build_context_blocks(sources)
     _acquire_groq_slot()
+
+    if wants_sse:
+        def _groq_sse_stream() -> Iterator[str]:
+            parts: List[str] = []
+            try:
+                yield _sse_event("status", {"stage": "searching", "message": "Searching the corpus..."})
+                yield _sse_event("status", {"stage": "writing", "message": "Writing the answer..."})
+                for tok in stream_groq_answer(context_blocks, question):
+                    parts.append(tok)
+                    yield _sse_event("token", {"text": tok})
+
+                answer = strip_thinking_tags("".join(parts))
+                refused, citations_valid = evaluate_citations(answer, len(sources))
+                result_payload = {
+                    "answer": answer,
+                    "sources": [] if refused else [s.model_dump() for s in sources],
+                    "refused": refused,
+                    "citations_valid": citations_valid,
+                    "best_distance": best_distance,
+                    "direct_article": False,
+                }
+                if citations_valid:
+                    _cache_put(question, result_payload)
+                yield _sse_event("done", {**result_payload, "cached": False})
+            except Exception as e:
+                code, detail = _map_groq_exception(e)
+                yield _sse_event("error", {"status_code": code, "detail": detail})
+            finally:
+                _release_groq_slot()
+
+        return StreamingResponse(
+            _groq_sse_stream(),
+            media_type="text/event-stream",
+            headers=_sse_response_headers(),
+        )
+
+    # Non-SSE JSON fallback for plain REST callers
     try:
-        active_key = require_groq_api_key()
-        client = Groq(api_key=active_key)
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Context passages:\n{context_blocks}\n\nQuestion: {question}",
-            },
-        ]
-        try:
-            response = client.chat.completions.create(
-                model=GROQ_MODEL,
-                temperature=0,
-                max_tokens=1000,
-                messages=messages,
-            )
-            raw_answer = response.choices[0].message.content or ""
-        except groq.APIError as e:
-            if (
-                "model_not_found" in str(e).lower()
-                and GROQ_FALLBACK_MODEL
-                and GROQ_MODEL != GROQ_FALLBACK_MODEL
-            ):
-                logger.warning(
-                    f"Configured model '{GROQ_MODEL}' not found for this key. "
-                    f"Falling back to '{GROQ_FALLBACK_MODEL}'..."
-                )
-                response = client.chat.completions.create(
-                    model=GROQ_FALLBACK_MODEL,
-                    temperature=0,
-                    max_tokens=1000,
-                    messages=messages,
-                )
-                raw_answer = response.choices[0].message.content or ""
-            else:
-                raise
-        answer = strip_thinking_tags(raw_answer)
+        answer = strip_thinking_tags("".join(stream_groq_answer(context_blocks, question)))
     except HTTPException:
         raise
-    except groq.RateLimitError as e:
-        logger.error(f"Groq RateLimitError: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Groq API rate limit exceeded. Please try again later.",
-        )
-    except groq.AuthenticationError as e:
-        logger.error(f"Groq AuthenticationError: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Groq API authentication failed. Please verify your GROQ_API_KEY in .env.",
-        )
-    except groq.APITimeoutError as e:
-        logger.error(f"Groq APITimeoutError: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Groq API request timed out. Please retry.",
-        )
-    except groq.APIConnectionError as e:
-        logger.error(f"Groq APIConnectionError: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to connect to Groq API. Please check network connectivity.",
-        )
-    except groq.APIError as e:
-        logger.error(f"Groq APIError: {e}")
-        error_msg = getattr(e, "message", str(e))
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Groq API error: {error_msg}",
-        )
     except Exception as e:
-        logger.error(f"Unexpected error calling Groq: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="An unexpected internal error occurred during text generation.",
-        )
+        code, detail = _map_groq_exception(e)
+        raise HTTPException(status_code=code, detail=detail)
     finally:
         _release_groq_slot()
 
-    # f) CITATION CHECK
-    cited_nums = [int(n) for n in re.findall(r"\[(\d+)\]", answer)]
-    valid_source_indices = set(range(1, len(all_candidate_sources) + 1))
+    refused, citations_valid = evaluate_citations(answer, len(sources))
+    result_payload = {
+        "answer": answer,
+        "sources": [] if refused else [s.model_dump() for s in sources],
+        "refused": refused,
+        "citations_valid": citations_valid,
+        "best_distance": best_distance,
+        "direct_article": False,
+    }
+    if citations_valid:
+        _cache_put(question, result_payload)
 
-    is_refusal = (
-        answer == REFUSAL_MESSAGE
-        or REFUSAL_MESSAGE.lower() in answer.lower()
-        or "don't have enough information in my sources" in answer.lower()
-    )
-
-    citations_valid = True
-
-    invalid_citations = [n for n in cited_nums if n not in valid_source_indices]
-    if invalid_citations:
-        citations_valid = False
-        logger.warning(
-            f"Answer cited invalid source numbers: {invalid_citations}. "
-            f"Valid range is 1..{len(all_candidate_sources)}"
-        )
-
-    if not cited_nums and not is_refusal:
-        citations_valid = False
-        logger.warning("Answer has no citations and is not the refusal message.")
-
-    # g) Return sources: empty if refused, otherwise all retrieved context sources
-    refused = is_refusal
-    returned_sources = [] if is_refusal else all_candidate_sources
-
-    return AskResponse(
-        answer=answer,
-        sources=returned_sources,
-        refused=refused,
-        citations_valid=citations_valid,
-        best_distance=best_distance,
-    )
+    return AskResponse(**result_payload, cached=False)
 
 
 # Mount built React UI at "/" after API routes (/health, /ask) are registered

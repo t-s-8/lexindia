@@ -44,11 +44,29 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-120b").strip()
 
 # Retrieval & gate parameters (single source of truth)
-TOP_K = int(os.getenv("TOP_K", "6"))
+TOP_K = int(os.getenv("TOP_K", "4"))
+GROQ_MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "512"))
+ANSWER_CACHE_MAX = int(os.getenv("ANSWER_CACHE_MAX", "50"))
+PREWARM_CACHE = os.getenv("PREWARM_CACHE", "true").strip().lower() in {"1", "true", "yes"}
 MAX_DISTANCE = float(os.getenv("MAX_DISTANCE", "1.2"))
 MAX_CHUNKS_PER_SOURCE = int(os.getenv("MAX_CHUNKS_PER_SOURCE", "2"))
 MAX_QUESTION_CHARS = int(os.getenv("MAX_QUESTION_CHARS", "500"))
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "").strip()
+
+# Demo questions pre-warmed into the LRU cache at startup.
+# Exact-article and refusal questions cost 0 Groq calls; only the last 2 invoke Groq.
+DEMO_QUESTIONS = (
+    "What is Article 32?",
+    "What is Article 21?",
+    "What is Article 14?",
+    "What is Article 19?",
+    "What is Article 368?",
+    "What is Article 370?",
+    "What is Article 226?",
+    "Who won the 2011 Cricket World Cup?",
+    "What is the basic structure doctrine?",
+    "Is the right to privacy a fundamental right?",
+)
 
 # Persistent ChromaDB location
 DATA_DIR = BASE_DIR / "data"

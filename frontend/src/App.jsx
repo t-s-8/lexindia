@@ -60,14 +60,42 @@ export default function App() {
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
 
-    setMessages((prev) => [...prev, userMessage]);
+    const assistantId = (Date.now() + 1).toString();
+    const assistantTimestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    setMessages((prev) => [
+      ...prev,
+      userMessage,
+      {
+        id: assistantId,
+        sender: 'assistant',
+        answer: '',
+        sources: [],
+        refused: false,
+        citationsValid: null,
+        bestDistance: null,
+        cached: false,
+        directArticle: false,
+        isStreaming: true,
+        statusStage: 'searching',
+        statusMessage: 'Searching the corpus...',
+        timestamp: assistantTimestamp,
+      },
+    ]);
     setIsLoading(true);
+
+    const updateAssistant = (updater) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === assistantId ? updater(m) : m))
+      );
+    };
 
     try {
       const response = await fetch(`${API_BASE}/ask`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'Accept': 'text/event-stream',
         },
         body: JSON.stringify({ question: query }),
       });
@@ -83,22 +111,100 @@ export default function App() {
         throw new Error(errorDetail);
       }
 
-      const data = await response.json();
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
-      const assistantMessage = {
-        id: (Date.now() + 1).toString(),
-        sender: 'assistant',
-        answer: data.answer,
-        sources: data.sources || [],
-        refused: data.refused,
-        citationsValid: data.citations_valid,
-        bestDistance: data.best_distance,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      };
+      if (contentType.includes('text/event-stream') && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let receivedDone = false;
 
-      setMessages((prev) => [...prev, assistantMessage]);
+        const handleSseBlock = (block) => {
+          const trimmed = block.trim();
+          if (!trimmed) return;
+          let eventName = 'message';
+          const dataLines = [];
+          for (const line of trimmed.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          if (!dataLines.length) return;
+          const payload = JSON.parse(dataLines.join('\n'));
+
+          if (eventName === 'status') {
+            updateAssistant((m) => ({
+              ...m,
+              statusStage: payload.stage || m.statusStage,
+              statusMessage: payload.message || m.statusMessage,
+            }));
+          } else if (eventName === 'token') {
+            const chunk = payload.text || '';
+            if (chunk) {
+              updateAssistant((m) => ({
+                ...m,
+                answer: m.answer + chunk,
+                statusStage: null,
+              }));
+            }
+          } else if (eventName === 'done') {
+            receivedDone = true;
+            updateAssistant((m) => ({
+              ...m,
+              answer: payload.answer ?? m.answer,
+              sources: payload.sources || [],
+              refused: !!payload.refused,
+              citationsValid: payload.citations_valid,
+              bestDistance: payload.best_distance,
+              cached: !!payload.cached,
+              directArticle: !!payload.direct_article,
+              isStreaming: false,
+              statusStage: null,
+              statusMessage: null,
+            }));
+          } else if (eventName === 'error') {
+            throw new Error(payload.detail || 'Error while streaming answer.');
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split('\n\n');
+          buffer = parts.pop() || '';
+          for (const part of parts) {
+            handleSseBlock(part);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          handleSseBlock(buffer);
+        }
+        if (!receivedDone) {
+          updateAssistant((m) => ({ ...m, isStreaming: false, statusStage: null }));
+        }
+      } else {
+        const data = await response.json();
+        updateAssistant((m) => ({
+          ...m,
+          answer: data.answer,
+          sources: data.sources || [],
+          refused: data.refused,
+          citationsValid: data.citations_valid,
+          bestDistance: data.best_distance,
+          cached: !!data.cached,
+          directArticle: !!data.direct_article,
+          isStreaming: false,
+          statusStage: null,
+          statusMessage: null,
+        }));
+      }
     } catch (err) {
       console.error("API Error:", err);
+      setMessages((prev) => prev.filter((m) => m.id !== assistantId || m.answer));
       setError(err.message || `Failed to reach LexIndia backend at ${API_BASE || window.location.origin}. Please ensure the server is running.`);
     } finally {
       setIsLoading(false);
@@ -305,13 +411,19 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center gap-2">
-                        {!msg.refused && msg.citationsValid && (
+                        {msg.isStreaming && (
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-gold-500/10 text-gold-300 border border-gold-500/30">
+                            <span className="inline-block w-1.5 h-1.5 rounded-full bg-gold-400 animate-pulse" />
+                            {msg.statusMessage || 'Streaming answer...'}
+                          </span>
+                        )}
+                        {!msg.isStreaming && !msg.refused && msg.citationsValid && (
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                             <CheckCircle2 className="w-3 h-3" />
                             Verified Citations
                           </span>
                         )}
-                        {!msg.refused && msg.citationsValid === false && (
+                        {!msg.isStreaming && !msg.refused && msg.citationsValid === false && (
                           <span
                             role="status"
                             className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/40"
@@ -320,7 +432,7 @@ export default function App() {
                             Invalid / Missing Citation
                           </span>
                         )}
-                        {msg.refused && (
+                        {!msg.isStreaming && msg.refused && (
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20">
                             <AlertTriangle className="w-3 h-3" />
                             Source Refusal
@@ -333,7 +445,7 @@ export default function App() {
                     </div>
 
                     {/* Invalid Citation Warning Banner */}
-                    {!msg.refused && msg.citationsValid === false && (
+                    {!msg.isStreaming && !msg.refused && msg.citationsValid === false && (
                       <div
                         role="alert"
                         className="mb-4 rounded-xl bg-red-950/60 border border-red-500/40 px-3.5 py-2.5 text-xs sm:text-sm text-red-200 flex items-start gap-2"
@@ -346,9 +458,21 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Formatted Answer with Clickable Citations */}
+                    {/* Progress State (before first token arrives) or Streamed Answer */}
                     <div className="mb-4">
-                      {renderFormattedAnswer(msg.answer, msg.id, msg.sources, msg.refused)}
+                      {msg.isStreaming && !msg.answer ? (
+                        <div className="flex items-center gap-3 py-2 text-sm text-gold-200/90">
+                          <Scale className="w-4 h-4 text-gold-400 animate-spin flex-shrink-0" />
+                          <span>{msg.statusMessage || 'Searching the corpus...'}</span>
+                        </div>
+                      ) : (
+                        <>
+                          {renderFormattedAnswer(msg.answer, msg.id, msg.sources, msg.refused)}
+                          {msg.isStreaming && (
+                            <span className="inline-block w-2 h-4 ml-1 align-middle bg-gold-400/80 animate-pulse" aria-hidden="true" />
+                          )}
+                        </>
+                      )}
                     </div>
 
                     {/* RELEVANT SOURCE CARDS ACCORDION */}
@@ -446,26 +570,6 @@ export default function App() {
                 </div>
               );
             })}
-
-            {/* LOADING STATE BUBBLE */}
-            {isLoading && (
-              <div className="bg-navy-900/80 border border-gold-500/30 rounded-2xl rounded-tl-sm p-4 sm:p-5 shadow-xl animate-pulse flex items-center gap-3">
-                <div className="w-8 h-8 rounded-lg bg-gold-500/20 border border-gold-500/40 flex items-center justify-center flex-shrink-0">
-                  <Scale className="w-4 h-4 text-gold-400 animate-spin" />
-                </div>
-                <div className="flex-1 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-gold-300">
-                      Querying Constitution of India & Supreme Court Records...
-                    </span>
-                    <span className="text-[10px] text-slate-400 font-mono">Running</span>
-                  </div>
-                  <div className="h-2 bg-navy-800 rounded-full overflow-hidden">
-                    <div className="h-full bg-gradient-to-r from-gold-600 via-gold-400 to-gold-600 w-1/2 animate-[shimmer_1.5s_infinite]" />
-                  </div>
-                </div>
-              </div>
-            )}
 
             <div ref={messagesEndRef} />
           </div>
