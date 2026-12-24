@@ -381,6 +381,99 @@ def test_static_ui_served_at_root():
     assert "LexIndia" in res.text
 
 
+def test_struck_down_post_check_flags_omitted_invalidation():
+    minerva_src = main_mod.SourceItem(
+        id="judg_minerva_mills_p17_c23",
+        title="Minerva Mills Ltd. v. Union of India (1980), page 17",
+        text=(
+            "Clause 4 of Article 368 is beyond the amending power of Parliament "
+            "and must be struck down as such."
+        ),
+        metadata={"type": "judgment", "case_name": "Minerva Mills", "year": 1980, "page": 17},
+        citation_number=1,
+    )
+    art32_src = main_mod.SourceItem(
+        id="constitution_art_32",
+        title="Article 32 - Remedies for enforcement of rights conferred by this Part",
+        text="The right to move the Supreme Court is guaranteed.",
+        metadata={"type": "constitution", "article_number": "32"},
+        citation_number=2,
+    )
+
+    # Answer mentions Clause 4 of Article 368 without saying invalid/struck down/unconstitutional
+    refused, valid = main_mod.evaluate_citations(
+        "Clause (4) of Article 368 bars judicial review of constitutional amendments [1].",
+        [minerva_src],
+    )
+    assert refused is False
+    assert valid is False
+
+    # Answer explicitly says struck down -> valid
+    refused, valid = main_mod.evaluate_citations(
+        "Clause (4) of Article 368 was struck down in Minerva Mills [1].",
+        [minerva_src],
+    )
+    assert refused is False
+    assert valid is True
+
+    # Unrelated Article 32 answer must NOT false-positive
+    refused, valid = main_mod.evaluate_citations(
+        "Article 32 guarantees the right to move the Supreme Court [2].",
+        [minerva_src, art32_src],
+    )
+    assert refused is False
+    assert valid is True
+
+
+def test_regression_article_368_mentions_minerva_mills_strike_down():
+    res = client.post("/ask", json={"question": "What is Article 368?"})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    low = data["answer"].lower()
+    assert data["refused"] is False
+    assert data["citations_valid"] is True
+    assert "minerva mills" in low, data["answer"]
+    assert ("clause 4" in low or "clause (4)" in low) and ("clause 5" in low or "clause (5)" in low), data["answer"]
+    assert any(k in low for k in ("struck down", "invalid", "unconstitutional")), data["answer"]
+
+
+def test_regression_bommai_does_not_assert_blanket_rule():
+    res = client.post(
+        "/ask",
+        json={"question": "What did S.R. Bommai hold about President's Rule under Article 356?"},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    low = data["answer"].lower()
+    assert data["refused"] is False
+    assert data["citations_valid"] is True
+    assert "bommai" in low, data["answer"]
+    assert "always valid" not in low and "always unconstitutional" not in low, data["answer"]
+    assert any(
+        k in low
+        for k in (
+            "specific opinion",
+            "cited passage",
+            "excerpt",
+            "multi-opinion",
+            "other opinions",
+            "specific proclamation",
+            "specific rulings",
+            "narrow facts",
+            "particular",
+        )
+    ), f"Expected qualified scope in S.R. Bommai answer, got:\n{data['answer']}"
+
+
+def test_regression_article_32_does_not_restrict_to_citizens():
+    res = client.post("/ask", json={"question": "What is Article 32?"})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["refused"] is False
+    assert data["citations_valid"] is True
+    assert "citizen" not in data["answer"].lower(), data["answer"]
+
+
 def test_live_ask_article_32_returns_article_32_cited():
     res = client.post("/ask", json={"question": "What is Article 32?"})
     assert res.status_code == 200, res.text

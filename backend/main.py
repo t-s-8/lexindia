@@ -135,7 +135,7 @@ def _prewarm_demo_cache(coll: chromadb.Collection) -> None:
             finally:
                 _release_groq_slot()
 
-            refused, citations_valid = evaluate_citations(answer, len(sources))
+            refused, citations_valid = evaluate_citations(answer, sources)
             if citations_valid:
                 _cache_put(
                     q,
@@ -524,6 +524,14 @@ def match_case_names(question: str) -> List[str]:
     return matched
 
 
+# Articles whose bare-act PDF prints clauses later struck down by the Supreme Court
+# without the editorial footnote; skip the direct-article shortcut and include the
+# corresponding strike-down judgment passage so the LLM states the current law accurately.
+JUDICIALLY_INVALIDATED_ARTICLES: Dict[str, Tuple[str, str]] = {
+    "368": ("Minerva Mills", "Clause 4 of Article 368 clause 5 struck down unconstitutional"),
+}
+
+
 def retrieve_sources(
     coll: chromadb.Collection,
     question: str,
@@ -594,6 +602,32 @@ def retrieve_sources(
 
     # Pull top semantically relevant passages from any explicitly named case(s)
     case_candidates: List[Tuple[str, str, Dict[str, Any], Optional[float]]] = []
+    # Also attach the strike-down judgment passage for articles whose bare-act PDF omits the footnote
+    invalidated_specs = [
+        JUDICIALLY_INVALIDATED_ARTICLES[a]
+        for a in article_nums
+        if a in JUDICIALLY_INVALIDATED_ARTICLES
+    ]
+    for cname, inv_query in invalidated_specs:
+        try:
+            inv_res = coll.query(
+                query_texts=[inv_query],
+                n_results=1,
+                where={"$and": [{"type": "judgment"}, {"case_name": cname}]},
+                include=["documents", "metadatas", "distances"],
+            )
+            for doc_id, doc_text, meta, dist in zip(
+                inv_res.get("ids", [[]])[0],
+                inv_res.get("documents", [[]])[0],
+                inv_res.get("metadatas", [[]])[0],
+                inv_res.get("distances", [[]])[0],
+            ):
+                case_candidates.append(
+                    (str(doc_id), doc_text, meta if isinstance(meta, dict) else {}, dist)
+                )
+        except Exception as e:
+            logger.warning(f"Invalidation context query failed for '{cname}': {e}")
+
     for cname in matched_cases:
         try:
             case_res = coll.query(
@@ -717,6 +751,8 @@ def build_direct_article_result(
     article_nums = extract_article_numbers(question)
     if not article_nums or match_case_names(question):
         return None
+    if any(a.upper() in JUDICIALLY_INVALIDATED_ARTICLES for a in article_nums):
+        return None
     if best_distance is None or best_distance > MAX_DISTANCE:
         return None
 
@@ -745,8 +781,61 @@ def build_direct_article_result(
     }
 
 
-def evaluate_citations(answer: str, num_sources: int) -> Tuple[bool, bool]:
+_PROVISION_RE = re.compile(
+    r"\b(?:(article|art\.?)\s+(\d+[A-Za-z]?)|(section|sec\.?)\s+(\d+[A-Za-z]?)|clauses?\s*\(?\s*(\d+)\s*\)?)",
+    re.IGNORECASE,
+)
+_STRUCK_DOWN_SOURCE_RE = re.compile(
+    r"\b(?:struck\s+down|striking\s+down|unconstitutional|invalid(?:ated)?|ultra\s+vires|void|beyond\s+(?:the\s+)?amending\s+power)\b",
+    re.IGNORECASE,
+)
+_STRUCK_DOWN_ACK_RE = re.compile(
+    r"\b(?:invalid|struck\s+down|unconstitutional)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_provisions(text: str) -> set[str]:
+    provs: set[str] = set()
+    for m in _PROVISION_RE.finditer(text):
+        if m.group(1) and m.group(2):
+            provs.add(f"article {m.group(2).lower()}")
+        elif m.group(3) and m.group(4):
+            provs.add(f"section {m.group(4).lower()}")
+        elif m.group(5):
+            provs.add(f"clause {m.group(5).lower()}")
+    return provs
+
+
+def has_unflagged_struck_down_provision(answer: str, sources: List[SourceItem]) -> bool:
+    """
+    Returns True when a retrieved passage describes a provision as struck down/invalid
+    and the answer discusses that same provision without stating 'invalid', 'struck down',
+    or 'unconstitutional'.
+    """
+    if _STRUCK_DOWN_ACK_RE.search(answer):
+        return False
+
+    answer_provs = _extract_provisions(answer)
+    if not answer_provs:
+        return False
+
+    for src in sources:
+        src_text = src.text or ""
+        # Inspect sentences where a strike-down phrase occurs so unrelated articles
+        # mentioned elsewhere in the same chunk do not false-positive.
+        for sent in re.split(r"(?<=[.!?])\s+", src_text):
+            if not _STRUCK_DOWN_SOURCE_RE.search(sent):
+                continue
+            struck_provs = _extract_provisions(sent)
+            if answer_provs & struck_provs:
+                return True
+    return False
+
+
+def evaluate_citations(answer: str, sources: List[SourceItem]) -> Tuple[bool, bool]:
     """Returns (is_refusal, citations_valid) for a generated answer."""
+    num_sources = len(sources)
     cited_nums = [int(n) for n in re.findall(r"\[(\d+)\]", answer)]
     valid_source_indices = set(range(1, num_sources + 1))
 
@@ -768,6 +857,13 @@ def evaluate_citations(answer: str, num_sources: int) -> Tuple[bool, bool]:
     if not cited_nums and not is_refusal:
         citations_valid = False
         logger.warning("Answer has no citations and is not the refusal message.")
+
+    if not is_refusal and has_unflagged_struck_down_provision(answer, sources):
+        citations_valid = False
+        logger.warning(
+            "Answer discusses a provision described as struck down/invalid in retrieved "
+            "sources without flagging it as invalid, struck down, or unconstitutional."
+        )
 
     return is_refusal, citations_valid
 
@@ -1082,7 +1178,7 @@ async def ask_question(payload: AskRequest, request: Request):
                     yield _sse_event("token", {"text": tok})
 
                 answer = strip_thinking_tags("".join(parts))
-                refused, citations_valid = evaluate_citations(answer, len(sources))
+                refused, citations_valid = evaluate_citations(answer, sources)
                 result_payload = {
                     "answer": answer,
                     "sources": [] if refused else [s.model_dump() for s in sources],
@@ -1117,7 +1213,7 @@ async def ask_question(payload: AskRequest, request: Request):
     finally:
         _release_groq_slot()
 
-    refused, citations_valid = evaluate_citations(answer, len(sources))
+    refused, citations_valid = evaluate_citations(answer, sources)
     result_payload = {
         "answer": answer,
         "sources": [] if refused else [s.model_dump() for s in sources],
