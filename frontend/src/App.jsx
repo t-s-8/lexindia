@@ -15,7 +15,7 @@ import {
   ArrowRight
 } from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
+const API_BASE = import.meta.env.VITE_API_BASE ?? '';
 
 const EXAMPLE_QUESTIONS = [
   "Is the right to privacy a fundamental right?",
@@ -99,7 +99,7 @@ export default function App() {
       setMessages((prev) => [...prev, assistantMessage]);
     } catch (err) {
       console.error("API Error:", err);
-      setError(err.message || `Failed to reach LexIndia backend at ${API_BASE}. Please ensure the server is running.`);
+      setError(err.message || `Failed to reach LexIndia backend at ${API_BASE || window.location.origin}. Please ensure the server is running.`);
     } finally {
       setIsLoading(false);
     }

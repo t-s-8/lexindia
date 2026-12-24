@@ -19,9 +19,11 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,10 +32,12 @@ import groq
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from groq import Groq
 from pydantic import BaseModel
 
 from backend.config import (
+    BASE_DIR,
     CHROMA_DB_DIR,
     COLLECTION_NAME,
     FRONTEND_ORIGIN,
@@ -112,40 +116,100 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Configure CORS
-origins = [
-    FRONTEND_ORIGIN,
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=list(set(origins)),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Configure CORS (empty FRONTEND_ORIGIN => same-origin; no hardcoded localhost)
+cors_origins = [o.strip() for o in FRONTEND_ORIGIN.split(",") if o.strip()]
+if cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
-# In-memory per-IP rate limiting: 20 requests per minute
-RATE_LIMIT_REQUESTS = 20
+# In-memory per-IP rate limiting: 5 requests per minute, with empty-key pruning
+RATE_LIMIT_REQUESTS = 5
 RATE_LIMIT_WINDOW_SECS = 60.0
-ip_request_history: Dict[str, List[float]] = defaultdict(list)
+ip_request_history: Dict[str, List[float]] = {}
+_rate_limit_lock = threading.Lock()
 
 
 def check_rate_limit(client_ip: str) -> None:
-    """Enforces 20 requests per minute per IP."""
+    """Enforces 5 requests per minute per IP and prunes expired/empty IP entries."""
     now = time.time()
     cutoff = now - RATE_LIMIT_WINDOW_SECS
-    history = [ts for ts in ip_request_history[client_ip] if ts > cutoff]
-    if len(history) >= RATE_LIMIT_REQUESTS:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Rate limit exceeded. Maximum 20 requests per minute allowed.",
-        )
-    history.append(now)
-    ip_request_history[client_ip] = history
+    with _rate_limit_lock:
+        for ip in list(ip_request_history.keys()):
+            kept = [ts for ts in ip_request_history[ip] if ts > cutoff]
+            if kept:
+                ip_request_history[ip] = kept
+            else:
+                del ip_request_history[ip]
+
+        history = ip_request_history.get(client_ip, [])
+        if len(history) >= RATE_LIMIT_REQUESTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Rate limit exceeded. Maximum {RATE_LIMIT_REQUESTS} requests per minute allowed.",
+                headers={"Retry-After": "60"},
+            )
+        history.append(now)
+        ip_request_history[client_ip] = history
+
+
+# Global daily Groq quota counter & single in-flight concurrency guard (single worker)
+DAILY_GROQ_LIMIT = 80
+MAX_IN_FLIGHT_GROQ = 1
+_groq_guard_lock = threading.Lock()
+daily_groq_date: Optional[date] = None
+daily_groq_count: int = 0
+in_flight_groq_calls: int = 0
+
+
+def _seconds_until_utc_midnight() -> int:
+    """Returns seconds remaining until next UTC midnight (minimum 1)."""
+    now = datetime.now(timezone.utc)
+    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1, int((tomorrow - now).total_seconds()))
+
+
+def _acquire_groq_slot() -> None:
+    """
+    Guards Groq calls with:
+    - max 1 in-flight call (429 with Retry-After above that)
+    - global daily counter capped at 80 (429 with Retry-After until UTC midnight)
+    Incremented immediately before calling Groq.
+    """
+    global daily_groq_date, daily_groq_count, in_flight_groq_calls
+    today = datetime.now(timezone.utc).date()
+    with _groq_guard_lock:
+        if daily_groq_date != today:
+            daily_groq_date = today
+            daily_groq_count = 0
+
+        if in_flight_groq_calls >= MAX_IN_FLIGHT_GROQ:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Another legal query is currently being answered. Please retry shortly.",
+                headers={"Retry-After": "5"},
+            )
+
+        if daily_groq_count >= DAILY_GROQ_LIMIT:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Daily query limit ({DAILY_GROQ_LIMIT}) reached. Please try again tomorrow.",
+                headers={"Retry-After": str(_seconds_until_utc_midnight())},
+            )
+
+        daily_groq_count += 1
+        in_flight_groq_calls += 1
+
+
+def _release_groq_slot() -> None:
+    global in_flight_groq_calls
+    with _groq_guard_lock:
+        in_flight_groq_calls = max(0, in_flight_groq_calls - 1)
 
 
 # Default case titles fallback (supplemented by data/manifest.json)
@@ -644,7 +708,8 @@ async def ask_question(payload: AskRequest, request: Request):
 
     context_blocks = "\n\n".join(context_blocks_list)
 
-    # e) Call Groq with official SDK
+    # e) Call Groq with official SDK (daily counter + in-flight cap enforced right before call)
+    _acquire_groq_slot()
     try:
         active_key = require_groq_api_key()
         client = Groq(api_key=active_key)
@@ -683,6 +748,8 @@ async def ask_question(payload: AskRequest, request: Request):
             else:
                 raise
         answer = strip_thinking_tags(raw_answer)
+    except HTTPException:
+        raise
     except groq.RateLimitError as e:
         logger.error(f"Groq RateLimitError: {e}")
         raise HTTPException(
@@ -720,6 +787,8 @@ async def ask_question(payload: AskRequest, request: Request):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected internal error occurred during text generation.",
         )
+    finally:
+        _release_groq_slot()
 
     # f) CITATION CHECK
     cited_nums = [int(n) for n in re.findall(r"\[(\d+)\]", answer)]
@@ -756,6 +825,12 @@ async def ask_question(payload: AskRequest, request: Request):
         citations_valid=citations_valid,
         best_distance=best_distance,
     )
+
+
+# Mount built React UI at "/" after API routes (/health, /ask) are registered
+FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
+if FRONTEND_DIST_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="ui")
 
 
 if __name__ == "__main__":

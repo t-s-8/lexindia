@@ -7,6 +7,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .git/
-frontend/
+frontend/node_modules/
+frontend/dist/
 backend/chroma_db/
+test_results/
 .DS_Store

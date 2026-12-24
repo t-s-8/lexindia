@@ -19,9 +19,12 @@ Run with:
 """
 
 from collections import Counter
+from datetime import datetime, timezone
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import main as main_mod
@@ -40,6 +43,20 @@ from backend.ingest import (
 from backend.main import app, extract_article_numbers, get_collection, get_source_key, retrieve_sources
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_and_quota_state():
+    """Keep per-IP, daily, and in-flight counters isolated per test."""
+    main_mod.ip_request_history.clear()
+    main_mod.daily_groq_date = None
+    main_mod.daily_groq_count = 0
+    main_mod.in_flight_groq_calls = 0
+    yield
+    main_mod.ip_request_history.clear()
+    main_mod.daily_groq_date = None
+    main_mod.daily_groq_count = 0
+    main_mod.in_flight_groq_calls = 0
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +235,56 @@ def test_invalid_citation_sets_citations_valid_false():
     data = res.json()
     assert data["refused"] is False
     assert data["citations_valid"] is False
+
+
+def test_per_ip_rate_limit_enforces_5_per_minute_and_prunes_empty_ips():
+    # Seed a stale IP entry and verify pruning removes it
+    main_mod.ip_request_history["stale.ip"] = [time.time() - main_mod.RATE_LIMIT_WINDOW_SECS - 10]
+
+    for _ in range(main_mod.RATE_LIMIT_REQUESTS):
+        main_mod.check_rate_limit("1.2.3.4")
+
+    assert "stale.ip" not in main_mod.ip_request_history
+    assert len(main_mod.ip_request_history["1.2.3.4"]) == 5
+
+    with pytest.raises(HTTPException) as exc:
+        main_mod.check_rate_limit("1.2.3.4")
+    assert exc.value.status_code == 429
+    assert exc.value.headers.get("Retry-After")
+
+
+def test_daily_groq_limit_returns_429_with_retry_after_and_skips_refusals():
+    # Relevance-gate refusal must NOT increment daily counter
+    res_refused = client.post("/ask", json={"question": "Who won the 2011 Cricket World Cup?"})
+    assert res_refused.status_code == 200
+    assert res_refused.json()["refused"] is True
+    assert main_mod.daily_groq_count == 0
+
+    # At limit (80), /ask returns 429 with Retry-After and does not call Groq
+    main_mod.daily_groq_date = datetime.now(timezone.utc).date()
+    main_mod.daily_groq_count = main_mod.DAILY_GROQ_LIMIT
+    with patch.object(main_mod, "Groq") as mock_groq:
+        res_limited = client.post("/ask", json={"question": "What is Article 32?"})
+    assert res_limited.status_code == 429
+    assert int(res_limited.headers.get("Retry-After", "0")) >= 1
+    mock_groq.assert_not_called()
+
+
+def test_in_flight_groq_cap_returns_429_above_one():
+    main_mod.in_flight_groq_calls = 1
+    with patch.object(main_mod, "Groq") as mock_groq:
+        res_busy = client.post("/ask", json={"question": "What is Article 32?"})
+    assert res_busy.status_code == 429
+    assert int(res_busy.headers.get("Retry-After", "0")) >= 1
+    mock_groq.assert_not_called()
+
+
+def test_static_ui_served_at_root():
+    if not main_mod.FRONTEND_DIST_DIR.is_dir():
+        pytest.skip("frontend/dist not built")
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "LexIndia" in res.text
 
 
 def test_live_ask_article_32_returns_article_32_cited():

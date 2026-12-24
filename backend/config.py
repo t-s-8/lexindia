@@ -48,7 +48,7 @@ TOP_K = int(os.getenv("TOP_K", "6"))
 MAX_DISTANCE = float(os.getenv("MAX_DISTANCE", "1.2"))
 MAX_CHUNKS_PER_SOURCE = int(os.getenv("MAX_CHUNKS_PER_SOURCE", "2"))
 MAX_QUESTION_CHARS = int(os.getenv("MAX_QUESTION_CHARS", "500"))
-FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").strip()
+FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "").strip()
 
 # Persistent ChromaDB location
 DATA_DIR = BASE_DIR / "data"
