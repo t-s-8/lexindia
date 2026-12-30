@@ -348,7 +348,7 @@ export default function App() {
               Constitutional Intelligence at Your Fingertips
             </h2>
             <p className="text-slate-300 text-sm sm:text-base max-w-lg mb-8 leading-relaxed font-editorial">
-              Ask legal questions grounded strictly in the <strong className="text-gold-300 font-semibold">Constitution of India</strong> (450 Articles) and landmark <strong className="text-gold-300 font-semibold">Supreme Court judgments</strong> with verified citations.
+              Ask legal questions grounded strictly in the <strong className="text-gold-300 font-semibold">Constitution of India</strong> and landmark <strong className="text-gold-300 font-semibold">Supreme Court judgments</strong> with verified citations.
             </p>
 
             {/* 3 EXAMPLE QUESTION CHIPS */}

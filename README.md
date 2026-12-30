@@ -73,11 +73,11 @@ All defaults live in a single place: [`backend/config.py`](backend/config.py).
 | `TOP_K` | `4` | Number of context passages returned per query. |
 | `GROQ_MAX_TOKENS` | `512` | Max generated tokens per streamed answer. |
 | `ANSWER_CACHE_MAX` | `50` | In-memory LRU cache capacity for normalized questions. |
-| `PREWARM_CACHE` | `true` | Pre-warms 10 demo questions into cache at startup. |
+| `PREWARM_CACHE` | `true` | Pre-warms the 10 demo questions into the cache in a background thread after the port is up. |
 | `MAX_DISTANCE` | `1.2` | Single relevance gate threshold in `backend/config.py`. |
 | `MAX_CHUNKS_PER_SOURCE` | `2` | Caps how many chunks any single judgment or article contributes to top-k. |
 | `MAX_QUESTION_CHARS` | `500` | Input validation limit for `POST /ask`. |
-| `FRONTEND_ORIGIN` | `""` | Leave blank for same-origin deployment; set comma-separated origin(s) for cross-origin dev. |
+| `FRONTEND_ORIGIN` | *(empty)* | Comma-separated allowed CORS origins. Empty adds no CORS middleware, which is correct for the single-service deployment where the API also serves the built UI. |
 
 ### Why `MAX_DISTANCE = 1.2`?
 
@@ -90,7 +90,7 @@ Setting `MAX_DISTANCE = 1.2` lets legitimate legal queries pass while refusing o
 ## Corpus & Manifest
 
 Every source document and its origin URL is listed in [`data/manifest.json`](data/manifest.json) (`3,230` chunks total):
-- `data/constitution.pdf` — **`450` live Articles** (`480` chunks), verified at ingest with assertions checking `>= 448`, `extracted == indexed`, and canary articles `14, 19, 21, 32, 226, 334, 338, 356, 368, 370`.
+- `data/constitution.pdf` - the bare-act PDF, ingested under two hard checks: a floor of 448 extracted Articles and ten canary Articles that must all parse (`14, 19, 21, 32, 226, 334, 338, 356, 368, 370`). Ingest fails loudly if either check misses. The index reports its own live chunk count at `GET /health` (`total_chunks`).
 - `data/judgements/` — **`11` landmark Supreme Court judgments** (`2,750` chunks):
   - **Article 21:** *A.K. Gopalan v. State of Madras* (1950), *Maneka Gandhi v. Union of India* (1978), *Justice K. S. Puttaswamy v. Union of India* (2017)
   - **Article 19:** *Shreya Singhal v. Union of India* (2015), *Anuradha Bhasin v. Union of India* (2020)

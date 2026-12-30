@@ -8,7 +8,7 @@ FastAPI app for LexIndia:
 - POST /ask taking {question: str}
 - Article-number detection with Chroma metadata pre-filtering
 - Per-source document cap (MAX_CHUNKS_PER_SOURCE)
-- 20 requests per minute in-memory per-IP rate limit
+- 5 requests per minute in-memory per-IP rate limit
 - Relevance gate on Chroma vector distances (MAX_DISTANCE)
 - Groq LLM completion with SYSTEM_PROMPT and context blocks
 - Citation verification ([n])
@@ -154,9 +154,27 @@ def _prewarm_demo_cache(coll: chromadb.Collection) -> None:
     logger.info(f"Pre-warmed {warmed}/{len(DEMO_QUESTIONS)} demo questions into LRU cache")
 
 
+# Set once the background warm-up finishes; useful for logs and future readiness checks.
+_warmup_done = threading.Event()
+
+
+def _run_warmup(coll: chromadb.Collection) -> None:
+    """Embedding-model load + demo cache pre-warm, run off the startup path."""
+    t0 = time.perf_counter()
+    try:
+        _warm_embedding_model(coll)
+        if PREWARM_CACHE:
+            _prewarm_demo_cache(coll)
+    except Exception as e:
+        logger.warning(f"Background warm-up failed: {e}")
+    finally:
+        _warmup_done.set()
+        logger.info(f"Warm-up finished in {time.perf_counter() - t0:.2f}s")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Loud startup check, eager embedding model load, and demo cache pre-warm."""
+    """Loud startup check, then warm-up in a daemon thread so the port binds first."""
     try:
         require_groq_api_key()
     except RuntimeError:
@@ -181,9 +199,15 @@ async def lifespan(_app: FastAPI):
             )
         else:
             logger.info(f"ChromaDB ready: collection='{COLLECTION_NAME}', total_chunks={count}")
-            _warm_embedding_model(coll)
-            if PREWARM_CACHE:
-                _prewarm_demo_cache(coll)
+            # Warm-up no longer blocks startup: uvicorn binds the port as soon as this
+            # lifespan yields. Live requests reuse the same collection handle and, until
+            # warm-up finishes, simply pay the cold embedding cost on their own query.
+            threading.Thread(
+                target=_run_warmup,
+                args=(coll,),
+                name="lexindia-warmup",
+                daemon=True,
+            ).start()
     except Exception as e:
         logger.critical(f"ChromaDB startup check failed: {e}")
 
@@ -739,6 +763,29 @@ def _build_context_blocks(sources: List[SourceItem]) -> str:
     )
 
 
+# A chunk can run past the end of its own Article: ingest keeps any heading it did not
+# recognise inside the previous Article's body (e.g. the omitted Article 132A stub ends
+# up inside Article 32, and Part/Chapter headings ride along too). Matches the next
+# Article, Part or Chapter heading.
+_NEXT_HEADING_RE = re.compile(
+    r"(?:^|\n)\s*(?:PART\s+[IVXLC]+\b|CHAPTER\s+[IVXLC]+\b|(?:\d+\[|\*+\[|\[)?(\d+[A-Z]?)\.\s*(?:\d+\[|\*+\[|\[)?[A-Z])",
+    re.MULTILINE,
+)
+
+
+def _trim_to_article_boundary(text: str, article_number: str) -> str:
+    """Cuts chunk text at the next Article/Part/Chapter heading so it ends with the asked Article."""
+    own = str(article_number).upper()
+    for m in _NEXT_HEADING_RE.finditer(text):
+        if m.start() == 0:
+            continue  # the chunk's own heading
+        num = (m.group(1) or "").upper()
+        if num and num == own:
+            continue  # the same Article's heading repeated inside its own body
+        return text[: m.start()].rstrip()
+    return text.rstrip()
+
+
 def build_direct_article_result(
     question: str,
     selected_chunks: List[Tuple[str, str, Dict[str, Any], Optional[float]]],
@@ -766,7 +813,17 @@ def build_direct_article_result(
     if not direct_chunks:
         return None
 
-    sources = _build_source_items(direct_chunks)
+    sources = _build_source_items(
+        [
+            (
+                doc_id,
+                _trim_to_article_boundary(doc_text, meta_dict.get("article_number", "")),
+                meta_dict,
+                dist,
+            )
+            for doc_id, doc_text, meta_dict, dist in direct_chunks
+        ]
+    )
     sections = [
         f"**{s.title}** [{s.citation_number}]\n\n{s.text.strip()}" for s in sources
     ]
