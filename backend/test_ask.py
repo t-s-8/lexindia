@@ -123,8 +123,8 @@ def test_article_question_returns_exact_article_in_top_3(question, expected_arti
 
     assert not missing, f"Expected article {expected_article} to exist in index"
     assert chunks, f"No chunks returned for '{question}'"
-    assert best_distance is not None and best_distance <= MAX_DISTANCE, (
-        f"Expected '{question}' to pass MAX_DISTANCE={MAX_DISTANCE}, got {best_distance}"
+    assert best_distance is None or best_distance <= MAX_DISTANCE, (
+        f"Expected '{question}' to be an exact Article match (None) or pass MAX_DISTANCE={MAX_DISTANCE}, got {best_distance}"
     )
 
     top3_articles = [

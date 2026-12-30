@@ -103,8 +103,7 @@ def _prewarm_demo_cache(coll: chromadb.Collection) -> None:
             if (
                 missing_article
                 or not selected_chunks
-                or best_distance is None
-                or best_distance > MAX_DISTANCE
+                or (best_distance is not None and best_distance > MAX_DISTANCE)
             ):
                 _cache_put(
                     q,
@@ -592,6 +591,16 @@ def retrieve_sources(
                 key=_sort_article_chunk_key,
             )
 
+            if len(art_ids) <= max_per_source:
+                # The whole Article fits in the answer, so there is nothing to rank.
+                # Skipping the query also skips a full query embedding, which is the
+                # single most expensive step of a request on a slow CPU.
+                for doc_id, doc_text, meta in paired:
+                    exact_candidates.append(
+                        (str(doc_id), doc_text, meta if isinstance(meta, dict) else {}, None)
+                    )
+                continue
+
             # Rank sub-chunks of the matched article semantically via Chroma distances
             try:
                 dist_res = coll.query(
@@ -670,6 +679,18 @@ def retrieve_sources(
                 )
         except Exception as e:
             logger.warning(f"Case-filtered query failed for '{cname}': {e}")
+
+    # The question named Article(s) we already have, named no case, and none of them
+    # needs a strike-down passage: the direct path answers from these exact chunks, and
+    # any other Article a corpus-wide search added would be filtered out anyway. Return
+    # now and skip that search, which costs a second query embedding for nothing.
+    if matched_article_count and not matched_cases and not invalidated_specs:
+        priority_dists = [c[3] for c in exact_candidates if c[3] is not None]
+        return (
+            select_diverse_chunks(exact_candidates, top_k=top_k, max_per_source=max_per_source),
+            min(priority_dists) if priority_dists else None,
+            False,
+        )
 
     # Over-fetch vector results dynamically (clamped to collection size)
     total_chunks = coll.count()
@@ -800,7 +821,9 @@ def build_direct_article_result(
         return None
     if any(a.upper() in JUDICIALLY_INVALIDATED_ARTICLES for a in article_nums):
         return None
-    if best_distance is None or best_distance > MAX_DISTANCE:
+    # A named Article that exists in the index is answered from that Article: no vector
+    # distance is needed to decide it is on topic, so None means "exact Article match".
+    if best_distance is not None and best_distance > MAX_DISTANCE:
         return None
 
     requested = {a.upper() for a in article_nums}
@@ -1171,8 +1194,7 @@ async def ask_question(payload: AskRequest, request: Request):
     if (
         missing_article
         or not selected_chunks
-        or best_distance is None
-        or best_distance > MAX_DISTANCE
+        or (best_distance is not None and best_distance > MAX_DISTANCE)
     ):
         logger.info(
             f"Relevance gate triggered: question='{question}', "
